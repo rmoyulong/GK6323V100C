@@ -1,270 +1,398 @@
-# GK6323V100C 内核（USB 声卡支持）—— 构建与刷写
+# GK6323V100C（MediaBox_Q7_Sumavision）开发档案
 
-面向国科微 GK6323V100C 机顶盒（整机型号 ChaoGe Z71A）的自编译 ARM64 内核。
-产物形态与 [hi3798mv100 仓库](https://github.com/rmoyulong/hi3798mv100) 一致：
-**一个内嵌设备树的 uImage 内核 + 一份内核模块**。
+> **冻结日期**：2026-11-30
+> **项目状态**：可用。Debian Trixie + Lyrion Music Server 已长期稳定运行。
+> **适用板卡**：国科微 GK6323V100C 方案整机，整机型号 ChaoGe Z71A，**1 GiB 内存版**。
+
+本文档用于交接。凡涉及路径、文件名、分区、地址、配置分层，一律以本档与仓库原文为准，不再凭记忆或旧版本改写。
 
 ---
 
-## 一、先说清楚：这台机器不是海思 MV200H
+## 0. 一句话总结
 
-早前把 GK6323V100C 当成"硅片等同海思 Hi3798MV200H（4×A53 + GIC-400）"，
-这个判断是**错的**。数据取自真机运行中的原厂内核（真机导出的设备树 +
-`/proc/cpuinfo`）：
+把一台原厂 Android 机顶盒改成跑**主线 Linux 7.4-rc3 + Debian Trixie** 的音乐服务器（Lyrion Music Server）。
+五个"整机不能用"的硬故障已全部解决：**扫库即重启、systemd 服务全线起不来、eMMC 慢、USB 声卡不认、看门狗告警**。
+两处已知放弃/未决：板载 ES8316 codec（i2c2 总线不通）、eMMC DDR50（需配套写 CRU 时钟驱动）。
 
-| 项目 | 真机 GK6323V100C（本仓库目标） | 海思 Hi3798MV200H（此前误判） |
+---
+
+## 1. 项目目标与最终形态
+
+| 层 | 选型 | 说明 |
 | --- | --- | --- |
-| 根 compatible | `chaoge,z71a` / `goke,gk6323v100c` | `hisilicon,hi3798mv200` |
-| CPU | 4×`arm,cortex-a55`（part 0xd05） | 4×`arm,cortex-a53` |
-| 中断控制器 | `arm,gic-v3`（GICD 0xf1000000 / GICR 0xf1040000） | `arm,gic-400` |
-| PSCI | `arm,psci-0.2` | `arm,psci-1.0` |
-| 时钟/复位 | `goke,gk6323v100c-cru`（国科私有） | `hisilicon,hi3798mv200-crg` |
-| 内存 | 2 GiB（真机 MemTotal 2018984 kB） | 机型而异 |
-
-外设 IP 地址确实相像（UART `f8b00000`、eMMC `f9830000`、网口 `f9c30000`、
-USB `f9880000`/`f9890000`），但 **CPU 核与中断控制器是根本性不同**，
-拿海思 A53 的板级设备树去启动，GIC 初始化必然失败，表现就是**红灯循环重启**。
-
-所以本仓库的板级设备树是**自己写的**：`dts/gk6323v100c-chaoge-z71a.dts`，
-逐项取自真机，不套用海思的 `hi3798mv200h` 板级。
+| 内核 | mainline `7.4.0-rc3` | 仓库 `torvalds/linux.git`，补丁库 `rmoyulong/histb-mainline_patches` |
+| 用户态 | Debian Trixie | 由 `create_trixie_rootfs.yaml` 用 debootstrap 生成 |
+| 应用 | Lyrion Music Server（`squeezeboxserver`） | 服务单元名 `squeezeboxserver`，uid/gid 1000 |
+| 音乐库 | NAS `192.168.31.60:/mnt/music/music` | **NFS v3** 挂到 `/mnt/NAS`，459 GB |
+| 声音输出 | USB 声卡（`4c4a:4155` Jieli 复合设备） | 板载 ES8316 放弃，见 §5.9 |
+| 存储布局 | eMMC `/dev/mmcblk0` | 根文件系统 = `p18`；见 §2 分区表 |
 
 ---
 
-## 二、与 hi3798mv100 的差别（只有 5 处）
+## 2. 硬件事实清单
 
-流程、目录骨架、产物命名、刷写顺序都与 mv100 那套同构，实质差别如下：
+以下全部为本次开发中**实测/实读**所得，是后续一切工作的前提。
 
-| 项目 | hi3798mv100 | 本仓库 |
+| 项目 | 实测值 | 依据 |
 | --- | --- | --- |
-| 架构与工具链 | `ARCH=arm` | `ARCH=arm64`，`aarch64-linux-gnu-` |
-| 内核镜像 | `zImage`（XZ压缩）→ `-A arm` uImage | `Image`（无压缩）→ `-A arm64` uImage |
-| 设备树 | 类同做法，追加到镜像末尾 | 追加到 `Image` 末尾，另单独发一份 |
-| 单板配置 | `kernel.config`（整份） | 功能配置 `kernel.config` + 体积裁剪 `slim.config` 两层叠加 |
-| 刷写分区 | `boot` | `boot = /dev/mmcblk0p15`，另有 `dtbo = /dev/mmcblk0p10` |
+| SoC | 国科微 GK6323V100C | 整机丝印、原厂 dtbo |
+| CPU | 4×Cortex-A55 | 设备树、`/proc/cpuinfo` |
+| 中断控制器 | GICv3（GICD `0xf1000000` / GICR `0xf1040000`） | 非 GIC-400 |
+| **内存** | **1 GiB**（单颗） | 颗粒丝印 `CXDB3ABAM`（长鑫 CXMT，CXDB3ABAM-MK = LPDDR4X 8Gbit = 1GiB 单颗），无第二颗；`free -m` = 986 MB |
+| eMMC | 三星 `KLM8G1GETF-B041`，8 GB | 颗粒丝印 |
+| 网口 | 板载百兆（`hisilicon,hisi-femac-v2` + 内置 FE PHY） | MDIO 地址 **1**（非 2） |
+| MAC | `06:3B:82:1D:A2:43` | U-Boot 从 `deviceinfo` 分区读出并打印 |
+| USB | EHCI + OHCI，**无 xHCI** | 真机只有两个主机控制器 |
+| USB PHY | INNO USB2 PHY 单实例双端口，基址 `0xf9865000` | 主线 mv200 dtsi 同源 |
+| I2C | 3 路，`hisilicon,hix5hd2-i2c`（原厂三条均 okay） | 原厂 dtbo + `ls /dev/i2c-*` |
+| RTC | PCF8563 @ i2c2 `0x51` | **不应答**，见 §5.9 |
+| 板载 codec | ES8316 @ i2c2 `0x10` | **不应答**，见 §5.9 |
+| 音频控制器 | AIAO @ `0xf8cd0000`（`hi3798mv200-aiao-i2s` 同源） | 板载 I2S 送 ES8316 |
+| 看门狗 | SP805 @ `0xf8a2c000` | 已修好，`/dev/watchdog` 存在 |
+| 控制台 | `ttyAMA0`（PL011 @ `0xf8b00000`） | `console=ttyAMA0` |
+| CRU/CRG | `clock@f8a22000`（0x400） | 三重依据见 §5 与 dts 注释 |
 
----
+### 2.1 分区表（`blkdevparts`，来自 bootargs）
 
-## 三、产物
-
-| 文件 | 用途 | 落到哪 |
-| --- | --- | --- |
-| `boot.img` | uImage 内核，设备树追加在镜像末尾 | `/dev/mmcblk0p15`（60M） |
-| `gk6323v100c-chaoge-z71a.dtb` | 设备树 | **必须**写 `/dev/mmcblk0p10`（2M，dtbo） |
-| `modules.tar.gz` | 内核模块 | 解到 `/` |
-| `Image` | 裸内核，仅核对用 | 不刷 |
-| `config-7.4.*` | 实际使用的内核配置 | 不刷 |
-| `sha256sums.txt` | 上述产物的校验值 | 不刷 |
-
-**为什么 dtb 必须单独写 dtbo 分区**：真机运行时用的设备树来自 dtbo 分区
-（作者原 `boot.img` 内并没有内嵌 dtb）。内嵌的那份是冗余备份；漏写 dtbo
-等于没换设备树，新内核照样起不来。
-
----
-
-## 四、构建
-
-推到自己的 GitHub 仓库后：
-
-1. Settings → Actions → General → Workflow permissions 选 **Read and write**。
-2. Actions 里选「GK6323V100C 主线内核自动构建」→ Run workflow。
-3. 也可以在改动 `kernel.config`、`slim.config`、`apply_histb_patches.sh`、`dts/*.dts`
-   或本workflow时自动触发。
-
-> **配置分层说明（两层职责必须分清）**：
-> `kernel.config` = 功能层，**只写「要打开什么」**（`CONFIG_X=y` / `=m` / `="串"`）；
-> `slim.config` = 裁剪层，**只写「要关掉什么」**（`# CONFIG_X is not set`）。
-> 合并顺序：`defconfig` → 功能层 → 裁剪层 → `olddefconfig`，裁剪层必须在功能层之后。
->
-> 流水线的**「配置分层纪律自检」**把这条钉死，违反即中止构建：裁剪层出现
-> `=y`/`=m`、功能层出现 `# … is not set`、或两层写了**同一个符号**，都会直接
-> 报错并打印行号。2026-11-19 那次失败正是两层互抢 `CONFIG_NTFS3_FS`、
-> `CONFIG_FB`、`CONFIG_MSDOS_FS`、`CONFIG_NLS_CODEPAGE_437`、
-> `CONFIG_DEBUG_INFO_NONE`，谁生效只取决于文件顺序。
->
-> 想继续压体积时：从 Release 下载 `config-7.4.*`（本次实际生效的 .config），
-> 在里面搜到想关的符号、**确认它是 `=y`**，再往 `slim.config` 加一行即可 ——
-> 不必改 workflow，也不必动功能层。`=m` 的项不用关：模块不进 Image，
-> 对 U-Boot 那道体积上限零贡献。
-
-流水线里会做这些把关：设备树静态校验（漏分号 / label 未定义 / 节点地址与
-reg 不符）→ **从补丁库 baseline 自动读取内核版本与基线 commit** → 内核版本与
-补丁基线核对 → 配置必须项硬校验 → 设备树追加处魔数必须是 `d00dfeed` →
-编译后的 dtb 反编译回读，确认含 `cortex-a55`、`gic-v3`、`pl011`、
-`snps,dw-mshc`、`gk6323v100c` → **dtb 体积必须 ≤ 16KiB**（超出即中止，因引导器
-只读 32 块）→ 镜像体积两道关都过（写不写得进 60M 分区、
-`ih_size` 是否在 U-Boot 的 `CONFIG_SYS_BOOTM_LEN` 之内，详见「已知限制」）。
-
-补丁库更新后**不必再改 workflow**：`KERNEL_VERSION` 与 `BASE_SHA` 以补丁库的
-`baseline` 文件为准（`=` 与 `:=` 两种写法都认），workflow 里写的那两个值只是
-补丁库缺该文件时的兜底。
-
-配置自检分四节，含义不同，别混看：
-
-| 小节 | 判什么 | 没通过意味着什么 |
-| --- | --- | --- |
-| 配置分层纪律自检 | 两层是否各守本分、有没有抢同一个符号 | **直接中止构建**，并打印违规行号 |
-| 必须项 | 少一项这台机器就起不来或目标落空 | **直接中止构建** |
-| 期望项 | 功能相关符号是否生效 | 只告警；会自动打印该符号的 Kconfig 定义，并区分「只是被关掉」与「内核树里没这个符号」 |
-| 已移除符号报告 | 补丁库已不再提供的符号（如 `HISI_FESTA_PHY`）在树里是否存在 | 仅报告，不中止 |
-| 派生符号报告 | 无 prompt 符号（`SND_PCM`、`SND_TIMER`、`ARM_GIC_V3_ITS` 等）的实际取值 | 仅报告。这类符号写进叠加层也改不动，所以叠加层里根本不写 |
-| 单板配置层逐行自检 | 功能层每一行是否真的落到最终 `.config` | 只告警；`=m` 行按 `[ym]` 判定（被 select 提升为 y 属正常） |
-| 裁剪层逐行自检 | 裁剪层每一行是否真的关上了 | 只告警；区分「仍是 y/m（多为被 select 拉起）」与「内核树无此符号」两种情形 |
-
-四个已经踩过、已经修掉的坑：
-
-- **`yes "" | make … olddefconfig` 会让整个步骤自杀**。步骤开着 `set -o pipefail`，
-  而 `olddefconfig` 是非交互的、根本不读 stdin：make 先退出，`yes` 随即收到
-  SIGPIPE，整条管道返回非零，`set -e` 立刻杀掉步骤 —— 日志里只有
-  `yes: standard output: Broken pipe` 和 `exit code 1`，后面的检查一个字都没跑。
-  v11 已删掉这段管道。实测 `set -euo pipefail; yes "" | true` 退出码 1，
-  去掉 pipefail 为 0。
-- 自检取值统一走 `lookup()`。此前写成 `CUR="$(grep … | head -1)"`，一旦某符号在
-  `.config` 里一行都没有，`set -euo pipefail` 会让整个步骤**静默退出**，日志只剩
-  `exit code 1`，既没有告警也没有诊断。
-- 补丁库 `baseline` 是 make 写法（`KERNEL_VERSION := 7.4-rc3`）。只认 `=` 的正则会
-  取到空串、静默回落到兜底值，「自动读基线」形同失效；现在两种写法都认。
-- **取值处漏了 `|| true` 兜底**。2026-11-19 那次停在「内置命令行与早期控制台自检」：
-  只打了 `earlycon` / `console` 两行就 `exit code 1`。`clk_ignore_unused`、`rootwait`
-  是**无值标志**，回显用的 `grep -oE "…${k}=…"` 对它们必然零匹配、返回 1，
-  `pipefail` 把这条赋值判成失败，`set -e` 当场杀掉步骤。同一坑还在设备树
-  `bootargs` 比对、内存节点提取处。现四处一律补 `|| true`，并新增
-  **「工作流静态自检」** 步骤：凡"赋值 + 管道 `grep`/`head`"没兜底的，直接中止
-  构造并打印行号（只认真管道，不会误伤 `lookup()` 调用与 `od … | tr …`）。
-
----
-
-## 五、刷写（顺序不可颠倒）
-
-```bash
-# 0. 三个文件传到机器 /tmp：boot.img、gk6323v100c-chaoge-z71a.dtb、modules.tar.gz
-
-# 1. 备份原 boot 分区
-sudo dd if=/dev/mmcblk0p15 of=/root/boot.bak bs=1M conv=fsync
-
-# 2. 先装模块（内核与模块必须同版本）
-cd / && sudo tar -xzf /tmp/modules.tar.gz && sync
-
-# 3. 刷内核
-sudo dd if=/tmp/boot.img of=/dev/mmcblk0p15 bs=1M conv=fsync && sync
-
-# 4. 刷设备树 —— 本机型必须这一步
-sudo dd if=/tmp/gk6323v100c-chaoge-z71a.dtb of=/dev/mmcblk0p10 bs=1K conv=fsync && sync
-
-# 5. 重启
-sudo reboot
+```
+mmcblk0: 1M(fastboot),512K(bootargs),512K(bootargsbak),20M(recovery),2M(deviceinfo),
+         8M(securestore),2M(atf),8M(baseparam),8M(pqparam),2M(dtbo),10M(logo),
+         10M(logobak),20M(fastplay),20M(recoverybak),60M(boot),20M(misc),
+         20M(trustedcore),-(rootfs)
 ```
 
-也可以用仓库里的脚本一次做完（带备份、大小校验、dry-run）：
+| 关键分区 | 设备节点 | 起始 / 长度 | 用途 |
+| --- | --- | --- | --- |
+| boot | `/dev/mmcblk0p15` | 112M / 60M | `boot.img`（Image+dtb 拼接） |
+| dtbo | `/dev/mmcblk0p10` | 50M / 2M | `dtbo.img`（原厂 2MiB 格式） |
+| rootfs | `/dev/mmcblk0p18` | `root=/dev/mmcblk0p18` | Debian Trixie 根 |
 
-```bash
-sudo bash scripts/flash-boot.sh -i boot.img -m modules.tar.gz \
-     -d gk6323v100c-chaoge-z71a.dtb -n      # 先 dry-run 看一遍
-sudo bash scripts/flash-boot.sh -i boot.img -m modules.tar.gz \
-     -d gk6323v100c-chaoge-z71a.dtb         # 确认无误后真正执行
-```
+### 2.2 启动链路（真机实测，勿搞错）
 
-> **只刷 `p15` 不够**：本机 `bootcmd` 是 `bootm 0x04000000`，**没有第三个 fdt 参数**，
-> 内核用的设备树很可能取自 dtbo 分区（`p10`），所以 `p10` 要一并写。
-> 若串口仍然全静，按 `docs/troubleshooting.md` 第 1 条那组命令，在 U-Boot 里用
-> `bootm 0x04000000 - 0x03FFC000` 显式传一次设备树做对照 —— 那是**临时输入、
-> 不写环境变量**，断电即失效，不污染原厂参数。
+- `bootcmd` = `bootm 0x04000000`，**没有第三个 fdt 参数**：把 dtbo 分区读到 `0x03FFC000` 后只把 ATAGS 地址放进 x0。
+- dtbo 读取窗口 `mmc read 0 0x03FFC000 0x19000 0x20` = 32 块 = **16 KiB** → **dtb 必须 ≤ 16 KiB**，超了尾部被内核覆盖、开机红灯循环。
+- 因此工作流给 `arch/arm64/kernel/head.S` 的 `primary_entry` 插了一段 **dtb 兜底补丁**（哨兵注释 `GK6323_DTB_FALLBACK`）：读 `[x0]` 比对 fdt 魔数 `0xd00dfeed`，不是就改用 `0x03FFC000`；只用 x20/x21 两个 scratch。
 
 ---
 
-## 六、验证
+## 3. 软件栈与仓库结构
 
-接 TTL 串口（**115200**）看启动日志，按停在哪一步定位：
+### 3.1 仓库
 
-| 现象 | 说明 | 下一步 |
-| --- | --- | --- |
-| 一个字都没有，且**不复位** | 内核没拿到有效 fdt（首位嫌疑），或内存节点与实际不符 | 见 `docs/troubleshooting.md` 第 1 条：先在 U-Boot 里 `bdinfo` / `fdt print /memory` / `fdt print /chosen`，再试 `bootm 0x04000000 - 0x03FFC000` 显式传设备树 |
-| 红灯循环、TTL 里全是 U-Boot | 镜像超过 `CONFIG_SYS_BOOTM_LEN` | 看本文第八节第一条 |
-| 出 `Booting Linux` + earlycon 后停住 | 时钟或 eMMC 未就绪 | 看 troubleshooting「启动阶段」第 2 条 |
-| 打印出 mmcblk0 分区表 | eMMC 通了 | 看根文件系统能否挂载 |
-| 进到 shell | 第一阶段完成 | 插 USB 声卡，`cat /proc/asound/cards` |
+- 名称：**GK6323V100C**（本地目录曾用名 `hataketsu_GK6323V100C`，用户本地路径 `D:\tools\redmi ax6 openwrt\hataketsu_GK6323V100C`）
+- 地址：`https://github.com/rmoyulong/GK6323V100C`
+- 触发：push 到 `master`/`main`（限 `gk6323.yml`、`kernel.config`、`slim.config`、`apply_histb_patches.sh`、`dts/*.dts`、`dts/check-dts.py`），另有 `workflow_dispatch`
 
-起来后跑：
+### 3.2 目录结构（勿臆造路径）
 
-```bash
-sudo bash scripts/verify-device.sh
+```
+GK6323V100C
+├── apply_histb_patches.sh              # 根目录，打补丁入口（CI 调用）
+├── backup/                             # 救砖通道
+│   ├── 分区表_Debian.xml
+│   ├── backup.yml
+│   ├── bootargs.bin / bootargs.img
+│   ├── dtbo.img                        # 原厂 2MiB 刷机包格式
+│   └── uimage.img                      # 原厂 boot.img
+├── docs/
+│   ├── build-and-flash.md
+│   ├── partition-layout.md
+│   └── troubleshooting.md
+├── dts/
+│   ├── check-dts.py                    # 设备树静态校验
+│   └── gk6323v100c-chaoge-z71a.dts     # 板级设备树（逐项取自真机）
+├── .github/workflows/gk6323.yml        # 主构建工作流
+├── .github/workflows/create_trixie_rootfs.yaml   # rootfs 生成
+├── kernel.config                       # 功能配置层（只写启用项）
+├── slim.config                         # 裁剪配置层（只写关闭项）
+├── README.md
+└── scripts/{check-board-dtbo.sh, up_from_usr.sh, verify-device.sh}
 ```
 
-其中会判定设备树是否为 `GK6323V100C / Z71A`、USB 声卡模块是否加载、
-`/proc/asound/cards` 是否多出 USB 卡。
+### 3.3 工作流关键变量（基线值）
+
+| 项 | 值 |
+| --- | --- |
+| ARCH / CROSS_COMPILE | `arm64` / `aarch64-linux-gnu-` |
+| 内核仓库 | `https://github.com/torvalds/linux.git` |
+| 兜底 KERNEL_VERSION / BASE_SHA | `7.4-rc3` / `19d1b4de6d37bccecc3ad9144d279f1baa405eb1` |
+| uImage 加载/入口地址 | `0x02000000` |
+| boot 分区 | `/dev/mmcblk0p15`（112M，长 60M） |
+| dtbo 分区 | `/dev/mmcblk0p10`（50M，长 2M） |
+| **镜像体积门限** | `BOOT_IMAGE_MAX_MB: "14"`（当前值，详见 §5.10） |
+
+### 3.4 产物七项
+
+`boot.img`、`Image`、`gk6323v100c-chaoge-z71a.dtb`、`dtbo.img`、`modules.tar.gz`、`config-<KREL>`、`sha256sums.txt`
+
+- `boot.img` = `Image + dtb` 拼接后 `mkimage -A arm64 -C none -a 0x02000000 -e 0x02000000`
+- `dtbo.img` = dtb 置于开头 + `0x00` 补齐到正好 **2 MiB**（`truncate -s 2097152` 后 `dd conv=notrunc`），与原厂同格式，TTL 可整块刷 p10
 
 ---
 
-## 七、回滚
+## 4. 配置分层纪律（硬约束）
 
-```bash
-sudo dd if=/root/boot.bak of=/dev/mmcblk0p15 bs=1M conv=fsync && sync && reboot
-```
+| 层 | 文件 | 只允许写 | 合并顺序 |
+| --- | --- | --- | --- |
+| 功能层 | `kernel.config` | 启用项 `=y` / `=m` | ① defconfig |
+| 裁剪层 | `slim.config` | 关闭项 `# CONFIG_x is not set` | ② merge kernel.config |
 
-注意：本次同时改写了 dtbo 分区。回滚内核不会自动恢复原设备树；若手上有
-原机 `dtbo.img`，请一并写回 `/dev/mmcblk0p10`。手上没有原 dtbo 时，用
-`scripts/restore-stock.sh` 按提示操作。
+- 两层**不得写同一个符号**，否则谁生效只看文件顺序 → 会触发「配置分层纪律自检」并**直接中止构建**。
+- 合并顺序固定：`defconfig` → `scripts/config`（工作流内联） → `merge_config kernel.config` → `merge_config slim.config` → `make olddefconfig`。
+- 长命令行（earlycon/console/root/blkdevparts）**一律写在叠加层文件里**，不在步骤里用 `scripts/config --set-str CMDLINE` 拼。
 
 ---
 
-## 八、这一版的已知限制
+## 5. 问题档案（现象 → 根因 → 改动 → 验证）
 
-- **镜像大小有硬上限（最容易踩）**：`bootm` 跳转内核前拿 uImage 的 `ih_size`
-  与它编译时的 `CONFIG_SYS_BOOTM_LEN` 比较，超了就打印
-  `Image too large: increase CONFIG_SYS_BOOTM_LEN` 并复位 —— 表现是**红灯
-  循环重启、TTL 里全是 U-Boot、看不到任何内核输出**。
-  实测边界：作者原厂 `boot.img` 14,028,808 字节（`ih_size` 14,028,744）
-  能正常启动，本仓库上一版约 15MB 的镜像被同一台机器拒绝
-  → 真实上限落在 **(13.38MiB, 15MB)** 之间，最可能是 14MiB（`0xE00000`）；
-  另外 `bootcmd` 一次只读 30720 块 = 15MiB，读窗口也在同一条线上。
-  本版据此把目标定为 **`ih_size` ≤ 13MiB**，由 `BOOT_IMAGE_MAX_MB` 把关，
-  超过即中止，不发布不可刷的镜像。
-- **别照抄 hi3798mv100 的体积**：那个仓库是 arm32，uImage 里装的是 XZ 压缩、
-  自带解压头的 `zImage`，U-Boot 只看到压缩后的 8~9MB；本机是 arm64，
-  `Image` 既无解压头也不压缩，U-Boot 看到的是全量 —— 差别在镜像形态，
-  不在配置精瘦程度。`mkimage -C gzip` 也绕不过（gzip 分支把
-  `CONFIG_SYS_BOOTM_LEN` 当解压输出上限）。唯一有效的办法是真把 Image 编小：
-  Image 只装 `=y` 的代码，`=m` 的驱动对它零贡献，所以"能模块化的就模块化"，
-  外加关掉其它 arm64 平台。
-- **设备树体积（已核实不是瓶颈）**：`bootcmd` 从 dtbo 分区只读 32 块（16KiB）到
-  `0x03FFC000`，作者那版 dtb 是 9156 字节。本地按 dtb 规范逐字节核算本仓库的 dts：
-  **未精简版约 7100 字节、精简版约 3800 字节**，只占窗口 **23%**。
-  流水线每轮打印 dts/dtb 字节数、窗口占用与节点数，**超过 16KiB 直接中止**。
-  ⚠️ Release 列表里那个 "28.24 KB" 是页面相邻字段粘连显示的结果，不是真实大小
-  （同一列表里 `boot.img` 也显示成 "1 MB"、`config` 显示成 "1322 KB"，都不合理）——
-  以 `sha256sums.txt` 或构建日志的「设备树体积诊断」一节为准。
-- **eMMC 依赖 bootloader 已配好的时钟**：国科私有 CRU 没有主线驱动，本版
-  把外设时钟改指 fixed-clock 并保持 `clk_ignore_unused`，能否起来取决于
-  引导器是否已把 SD/eMMC 时钟打开。这是第一版的最大不确定点。
-- **板载 ES8316 音频暂不可用**：它走国科 AIAO 控制器，主线无驱动；本版
-  设备树未包含该节点（保留给后续版本）。USB 声卡不受影响。
-- **内核版本号是 7.4.x**，不是作者那版 `6.18.46-gk6323-debian`，模块装在
-  `/lib/modules/7.4.x`，内核与模块必须一起替换。
-- CPU 变频（`goke,gk6323-cpufreq`）、红外、温度传感器同样缺少主线驱动，
-  本版未启用（`CPU_FREQ` / `RC_CORE` 已在裁剪层显式关掉，顺便省下体积）。
-- **体积把关只认"内置"**：`Image` 里只装 `=y` 的代码，`=m` 的驱动对体积零贡献。
-  流水线「体积构成」只统计 `built-in.a` 成员与 `vmlinux` 各段，模块对象单列；
-  别再照 `find . -name '*.o'` 那类清单裁剪（它把模块也算进来了，必然打空）。
-  单板用不到的两笔大头：`RC_CORE` 红外键映射表约 940KB（**不受
-  `MEDIA_SUPPORT` 约束**，必须单独关）与 `KALLSYMS` 符号表约 1.8MB
-  （需功能层先开 `EXPERT` 才关得动，代价是 oops 不再打印函数名）。
-- **网口 PHY 驱动缺一**：`HISI_FEMAC`（MAC）与 `MDIO_HISI_FEMAC`（MDIO 总线）
-  都在，但补丁库 rc3 版已移除 Festa PHY 驱动，`HISI_FESTA_PHY` 符号在内核树里
-  不存在。若这台机的 EPHY 正是 Festa 系列，网口可能拿不到 link —— 网口是第二
-  阶段的事，等驱动回到补丁库再补，流水线的「已移除符号报告」一节会盯住它。
-- **内核内置命令行是强制的（`CONFIG_CMDLINE_FORCE=y`，2026-11-19 起）**：
-  arm64 的 `arch/arm64/Kconfig` 里只有 `CMDLINE_FROM_BOOTLOADER` 与
-  `CMDLINE_FORCE` 两选一，**没有** `CMDLINE_EXTEND`（那是 arm32 的东西），
-  所以"保留引导器参数、再追加 earlycon"这条路在 arm64 上不存在。本版把
-  `earlycon=pl011,mmio32,0xf8b00000,115200n8` 在内的整串参数放进
-  `CONFIG_CMDLINE` 并强制启用，为的是让"串口看不见内核输出"不再发生。
-  代价一条：**单刷 dtbo 分区换 rootfs 的玩法会失效**（`root=` 由内核定死）。
-  进系统后想恢复该玩法，删掉功能层那两行（`CONFIG_CMDLINE=...` 与
-  `CONFIG_CMDLINE_FORCE=y`）、以及裁剪层里对应的
-  `# CONFIG_CMDLINE_FROM_BOOTLOADER is not set` 即可。
-- **内存是 2GiB，别信 U-Boot 那句 1 GiB**：本机 U-Boot 打印
-  `DRAM: 1 GiB` / `DDR Size: 1 GiB (Boot: 1 GiB)`，那是它自己的可映射上限，
-  不是硬件容量。真机导出设备树的 `memory@0 = 0x80000000` 与真机
-  `/proc/meminfo` 的 `MemTotal: 2018984 kB` 才作数（两者吻合）。
-  这个值写错方向都会出事：写小了白白少认一半内存，写大了内核会遍历并不存在的
-  物理页、在 console 建立之前挂住。流水线会把它与真机值比对，不一致时告警
-  （**不中止**，避免像 2026-11-19 那次用 U-Boot 的 1 GiB 误杀正确的 2GiB）。
+### 5.1 扫曲库几分钟后整机自动重启 —— 根因：CIFS 的 use-after-free
+
+- **现象**：LMS 建库扫描到一半，整机复位；崩溃寄存器 `x24=0xd0d0d0d0…`（SLUB poison），崩溃进程是 perl。
+- **根因**：7.4-rc3 主线 `cifs.ko` 的 use-after-free。与 CRG 时钟、看门狗无关。
+- **改动**：**彻底放弃 CIFS/Samba，整条改走 NFS v3**。关 `CIFS_MD4`/`CIFS_UPCALL` 只是收窄命中路径，治不了根，故连 `CIFS` 本体、`SMB_SERVER` 一起关。
+- **验证**：5160 首歌全量扫库 6 分 58 秒完成，全程无重启。
+- **状态**：✅ 解决。
+
+### 5.2 挂载协议改 NFS v3（CIFS → NFS）
+
+- **改动（三处）**：
+  - `kernel.config`：加 `NFS_FS=m`、`NFS_V3=y`、`NFS_V3_ACL=y`；删 CIFS 一族。
+  - `slim.config`：删「NFS_FS 关闭」项；保留 CIFS 一族关闭（`CIFS`/`CIFS_MD4`/`CIFS_UPCALL`/`CIFS_DFS_UPCALL`/`SMB_SERVER`/`NFSD`）。
+  - `create_trixie_rootfs.yaml`：debootstrap 加 `nfs-common`、`rpcbind`，删 `samba`/`smbclient`/`wsdd2`；写 NFS fstab；chroot 内 `systemctl enable remote-fs.target`。
+- **实测踩坑**：`mount.nfs` 报 `No such device` → 根因是内核 `# CONFIG_NFS_FS is not set`；随后 `access denied` → 跨网段 NAT，exports 加 `192.168.31.0/24` 与 `insecure` 后成功。
+- **NAS exports 关键行**：`/mnt/music/music 192.168.1.0/24(ro,sync,no_subtree_check,all_squash,anonuid=1000,anongid=1000)`
+- **状态**：✅ 解决。
+
+### 5.3 所有 systemd 服务起不来（`status=219/CGROUP`）
+
+- **现象**：LMS `status=219/CGROUP` / `No medium found`。
+- **排查链（两次误判）**：先误判"控制器被裁"→ 再误判 `CONFIG_CGROUP_V2` → 最终确认根因在 **rootfs 侧**：
+  - `fstab` 里 `/sys` 的类型被误写成 **`psysfs`**（应为 `sysfs`），`/sys` 根本没挂上 → `/sys/fs/cgroup` 当然没有。
+  - 内核本身没问题：`cat /proc/filesystems` 有 `cgroup`/`cgroup2`，`mount -t cgroup2 none /tmp/cg` 返回 0。
+- **改动**：修 fstab 拼写 `psysfs` → `sysfs`；`chroot` 内 `enable remote-fs.target`；`resize-once.service` 加 `After=local-fs.target network-online.target remote-fs.target`。
+- **验证**：`findmnt /sys/fs/cgroup` → `cgroup2 cgroup2`，`stat -fc %T` → `cgroup2fs`；`systemctl --failed` 仅剩包删残留的 `ksmbd.service`（新 rootfs 已不带）。
+- **状态**：✅ 解决。
+
+### 5.4 工作流里的假符号 `CONFIG_CGROUPS_V2`
+
+- **根因**：7.4-rc3 内核**没有** `CONFIG_CGROUPS_V2` 这个符号。工作流「必须项」写了它 → `olddefconfig` 丢弃 → 必须项校验必然失败 → **构建必挂**。
+- **证据**：同工作区可正常工作的 `hi3798mv100-kernel/kernel.config`，以及 7.4 树自带的 `Documentation/admin-guide/cgroup-v2.rst`。
+- **改动**：「必须项」由 `CGROUPS_V2` 改为 `CGROUPS MEMCG CPUSETS`。
+- **概念澄清**：cgroup2 只需 `CGROUPS=y` 常开，无需额外开关；v1 兼容拆成每控制器可选的 `MEMCG_V1`/`CPUSETS_V1`（默认关），那是 v1 开关、不是 v2 开关。
+- **状态**：✅ 解决。
+
+### 5.5 整机随机自动重启 —— 根因：设备树写死 2GiB vs 物理 1GiB ★核心
+
+- **现象**：`memtester 1536`、`dd` 写 2GiB 文件、扫曲库——全都是"一秒即挂"；而 `memtester 384`（不越线）一直通过。
+- **判定过程（纠正过两次）**：先误判为 SP805 看门狗 deferred probe → 再误判为 companion MPU 经 `/system/reset3716` 驱动 GPIO110 硬复位（此依据来自 `990-09-…bench-notes.patch`，原厂把 WDTCONTROL 留 0）→ **最终确认是真因**：设备树 `memory@0` 写死 **2 GiB**，而板上物理只有 **1 GiB**；内核按 2GiB 建线性映射，用量一越过 1GiB 就访问不存在的物理地址 → 整机瞬间复位。
+- **为什么 `mem=1G` 不管用**：arm64 上**设备树 memory 节点的范围优先于命令行 `mem=`**。只要节点还写着 2GiB，`mem=1G` 被忽略（实测 `free -h` 仍是 1.9Gi）。
+- **改动（dts）**：
+  - `memory@0` 的 `reg` 由 `0x80000000` 改为 `0x40000000`（2GiB → 1GiB）。
+  - 删除 `vdp@7f000000` 保留区（0x7f000000=2032MB，落在 1GiB 之外，本机无此内存）。
+  - `bl31@8020000`、`optee@d200000` 两块保留区都在 1GiB 内，照旧保留。
+- **验证**：刷入后 `free -m` total = 986 MB；5160 首扫库 6 分 58 秒无重启。
+- **状态**：✅ 解决。
+
+### 5.6 eMMC 写速偏慢（10.6 → 25.7 MB/s）
+
+- **现象**：`dd ... bs=1M count=512 conv=fsync` 只有 **10.6 MB/s**。
+- **根因**：内核自己说了 —— `mmc_host mmc0: Bus speed = 50000000Hz (req 25000000Hz, actual 25000000HZ div = 1)`：控制器上限 50MHz，内核却**只请求了 25MHz**。25MHz×8bit 单沿 = 12.5MB/s 总线，与实测相符。
+- **为什么只请求 25MHz**：dts 里 `mmc-ddr-1_8v` 对本机是**错的** —— U-Boot 自报这颗 eMMC 的 I/O 电压是 **3.3V**（`Mode: DDR50 / Voltage: 3.3V / Speed: 52000000Hz`），1.8V DDR 切不过去；同时又没声明高速模式 → 只剩默认 25MHz 一档。
+- **改动（dts）**：删 `mmc-ddr-1_8v`，加 `cap-mmc-highspeed` → 卡时钟提到 **52MHz**。
+- **验证**：
+  - `cat /sys/kernel/debug/mmc0/ios` → `clock: 52000000 Hz`、`timing spec: 1 (mmc high-speed)`、`bus width 8 bits`、`signal voltage 3.30 V` 四项全中。
+  - 写入速度 **25.7 MB/s**（约 2.4 倍），约 49% 总线效率（eMMC 写放大的正常损耗）。
+- **上一档 DDR50**：见 §9「下一步」，需配套 CRU 时钟驱动，本轮**未做**。
+- **状态**：✅ 已达当前驱动线上限。
+
+### 5.7 USB 声卡枚举 `error -62`（ETIME）
+
+- **现象**：`usb 2-2: device descriptor read/64, error -62`；更早（还没加 CRG 驱动时）是 `ehci … -110` + `ohci … -75` —— 这正是"主机控制器没接 PHY"的典型报法。
+- **根因**：**设备树里根本没有 PHY 节点**。OHCI/EHCI 无 `phys` 可引用，控制器能注册，但端口背后的 UTMI PHY 无人认领，一插设备就超时。
+- **改动（dts，两条）**：
+  - 新增 `usb2_phy1: usb-phy@f9865000`（`reg = <0xf9865000 0x800>`，`clocks = <&clk_24m>`，`resets = <&cru 0xbc 4>`），两个端口子节点各带自己的复位（port0 `0xbc 8`、port1 `0xbc 9`，**不给 reg 窗口**——该 PHY 变体起端口不需内核再编程）。
+  - 给 **ohci 与 ehci 都补上** `phys = <&usb2_phy1_port0>, <&usb2_phy1_port1>`。
+  - 写法逐条对齐主线 mv200（补丁库 915-02）。CRG 侧不用动：日志已显示 `usb_ohci48m`/`usb_utmi`/`usb_phy_ref` 门控全开、`usb_bus_rst`/`usb_phy_rst`/`usb_phy0_trst` 全释放。
+- **验证**：`dmesg | grep -i inno` → `hisi-inno-phy f9865000.usb-phy: Support 2 ports in maximum`；`lsusb` 列出 `4c4a:4155 Jieli Technology USB Composite Device`；`error -62` 消失；`aplay -l` 出现 card 1 `USB Audio`。
+- **状态**：✅ 解决。
+
+### 5.8 看门狗 `deferred probe pending`
+
+- **现象**：`amba f8a2c000.watchdog: deferred probe pending: (reason unknown)`；`/dev/watchdog` 不存在。
+- **根因**：**缺一行 `arm,primecell-periphid`**。这颗 SoC **没有实现 ARM primecell 的 ID 寄存器**（主线 `hi3798mv200.dtsi` 对该节点的原话就是 "arm primecell periphid registers are not implemented for this SoC"），AMBA 总线读不到 ID 就认不了设备，`sp805-wdt` 驱动 probe 永久返回 `-EPROBE_DEFER`。
+- **改动（dts）**：看门狗节点补上 `arm,primecell-periphid = <0x00141805>`（与原厂 dtbo、主线 mv200 dtsi 一致）。其它属性（时钟 `clk_24m`、`timeout-sec = <60>`）本来就已对齐原厂。
+- **验证**：`dmesg | grep -i "deferred probe"` 为空；`ls /dev/watchdog` 出现。
+- **状态**：✅ 解决。
+
+### 5.9 板载 ES8316 `ASoC error (-6)` —— 根因在 i2c2，放弃
+
+- **现象**：`es8316 0-0010: ASoC error (-6): at snd_soc_component_update_bits() …`（ENXIO，连续多个寄存器）。
+- **根因**：**i2c2 这条总线整体不通**，不是 codec 问题：
+  - 同一台机器**第一次启动**就报 `rtc-pcf8563 0-0051: write error` —— 这条线从来没通过。
+  - `i2cdetect -y -r 2`：`0x10` 显示 **UU**（client 被驱动占住，但 `i2cget -f` 一读就 `Read failed`），`0x51` 连 UU 都没有。
+  - i2c0/i2c1 整片空（已放出这两条供定位，见 dts，但两器件都不在它们上面）。
+  - 旁证：`supply avdd / cpvdd / dvdd / pvdd not found, using dummy regulator`（四路供电在 dts 里全是空的）。
+- **结论**：两个不同厂家的器件同时不应答，只剩板级解释 —— **I2C2 引脚没被复用成 I2C（或上拉缺失），或这版 1GB 板没贴这两颗料**。设备树这层无解。
+- **处置**：放弃板载 codec；声音改走 USB 声卡（`/etc/asound.conf` 把 default 指向 card 1）。
+- **状态**：⚠️ 放弃（硬件侧问题）。
+
+### 5.10 boot.img 体积与门限
+
+- **现象**：Image 超限时 U-Boot 打印 `Image too large: increase CONFIG_SYS_BOOTM_LEN` 并红灯循环重启。
+- **边界（实测）**：
+  - 下界：作者原厂 `boot.img` 14,028,808 字节（`ih_size` 14,028,744）能正常启动 → **上限 ≥ 13.38 MiB**。
+  - 上界：本仓库上一版约 15MB 的镜像被同一台机器拒绝 → **上限 < 15MB**。
+  - 故真实上限落在 **(13.38 MiB, 15MB)** 之间，最可能是 **14 MiB（0xE00000）**；U-Boot 的 `bootcmd` 一次只读 30720 块 = 15MiB，读窗口也在这条线上。
+- **体积压缩路径**：先关 `KALLSYMS`/`STACKTRACE`（省 ~1.8MB，14,847,115 → 13,995,147 字节）→ 再关 `BPF_SYSCALL`/`CGROUP_BPF`/`PSI` → `FAT`（`MSDOS_FS`/`VFAT_FS`/`NLS`）改模块。
+- **当前门限变量**：`BOOT_IMAGE_MAX_MB: "14"`（注意：同一文件的注释仍写"取 13MiB 作为目标"，属遗留文案，以变量为准）。
+- **状态**：⚠️ 未彻底收口（见 §9）。
+
+---
+
+## 6. 当前设备状态基线（可复现）
+
+刷入 2026-11-30 版 `boot.img` + `dtbo.img` 后，设备应达到以下状态：
+
+| 检查项 | 期望值 |
+| --- | --- |
+| `free -m` total | 986（1 GiB） |
+| `/sys/kernel/debug/mmc0/ios` | `clock: 52000000 Hz`、`timing spec: 1 (mmc high-speed)`、8 bits、3.30 V |
+| eMMC 写速（`dd … count=512 conv=fsync`） | ≈ 25.7 MB/s |
+| `findmnt /sys/fs/cgroup` | `cgroup2 cgroup2`；`stat -fc %T` = `cgroup2fs` |
+| `lsusb` | 含 `4c4a:4155 Jieli … USB Composite Device` |
+| `dmesg \| grep -i inno` | `Support 2 ports in maximum` |
+| `dmesg \| grep -i "deferred probe"` | **空** |
+| `/dev/watchdog` | 存在 |
+| `ls /dev/i2c-*` | 三个（0/1/2） |
+| `aplay -l` | card 0 哑的 ES8316；card 1 `USB Audio`（default 指向 card 1） |
+| `mount \| grep NAS` | `192.168.31.60:/mnt/music/music on /mnt/NAS … nfs …` |
+| `systemctl status squeezeboxserver` | `active (running)` |
+
+---
+
+## 7. 刷机与救砖
+
+1. **替换文件**：把 `gk6323v100c-chaoge-z71a.dts` 放回仓库 `dts/`，随 `boot.img` 重编重刷（dtb 照旧写 p10）。
+2. **不改 `bootcmd`、不 `saveenv`**：刷完直接 `reset` 即自动进系统。
+3. **保留 `backup/`**：`uimage.img`（原厂 boot.img）、`dtbo.img`（原厂 dtbo）、`bootargs.img` —— 出问题整块回刷即可。
+4. **U 盘救援**：见同目录 `GK6323V100C_U盘救援系统引导与刷机.md`。
+5. **一次只改一个变量**：内存 fix 与看门狗 fix 分两次做，便于定位。
+
+---
+
+## 8. 验证命令速查
+
+```bash
+# 内存
+free -m
+# eMMC 速率
+cat /sys/kernel/debug/mmc0/ios
+dd if=/dev/zero of=/root/t bs=1M count=512 conv=fsync   # 写速
+# cgroup2
+findmnt /sys/fs/cgroup ; stat -fc %T /sys/fs/cgroup
+# USB
+lsusb ; dmesg | grep -i -E "inno|error -6"
+# 看门狗
+ls -l /dev/watchdog ; dmesg | grep -i "deferred probe"
+# I2C 探测（-f 绕过被驱动占用的地址）
+for b in 0 1 2; do i2cdetect -y -r $b; done
+i2cget -y -f 2 0x10 0x00 ; i2cget -y -f 2 0x51 0x02
+ls /sys/bus/i2c/devices/
+# 声音
+aplay -l ; speaker-test -D default -c2 -t wav
+# NFS
+mount | grep NAS ; showmount -e 192.168.31.60
+# 应用
+systemctl status squeezeboxserver
+```
+
+---
+
+## 9. 遗留问题与下一步
+
+### 9.1 eMMC DDR50（未做，需先写 CRU 时钟 provider）
+
+- 现状：HS 8bit 52MHz 已是 `snps,dw-mshc` 通用驱动上限，25.7 MB/s 够用（eMMC 只放系统，曲库在 NFS）。
+- 要触发 DDR50（=U-Boot 已跑到的档，总线约 104MB/s）必须三件事同时做，缺一不可：
+  1. `kernel.config` 加 `CONFIG_MMC_DW_HI3798MV200=y`（符号存在，当前 not set）。
+  2. dts 给 emmc 四路时钟 `ciu/biu/ciu-sample/ciu-drive` + `clk-phase-mmc-ddr52` + `hisilicon,sap-dll-reg`。
+  3. 这四路时钟必须由 CRG 以**时钟 provider** 形式导出——现 CRG 按设计只做门控与复位。
+- 风险：动的是根文件系统所在那颗盘，probe 失败即 panic；主线 CRG 驱动自述"仍不完整"。
+- 仓库里已躺着一份草稿（`GK6323V100C-kernel/dts/` 那份用 `hisilicon,hi3798mv200-crg` 的 dts，eMMC 写 mv200 驱动、DLL 偏移 `0x39c`），但 memory 仍是 2GiB（会重启），说明从未跑起来。
+- **触发条件**：拿到能在 gk6323 上跑起来的主线 CRG 时钟 provider，或官方 CRU 时钟表。
+
+### 9.2 板载 ES8316（放弃）
+
+- 需要 I2C2 的**引脚复用/IOCON 配置**，或确认这版 1GB 板究竟有没有贴 ES8316 与 PCF8563。
+- 板载 codec 不是必需品：USB 声卡这条线已通，音乐服务不受影响。
+
+### 9.3 boot.img 体积门限（未彻底收口）
+
+- 彻底解决二选一：继续裁内核，或把 `BOOT_IMAGE_MAX_MB` 定为 14（已改）并把注释文案一并对齐。
+
+### 9.4 ★ 待核对：必须项清单与裁剪层互相冲突
+
+- `gk6323.yml` 第 837 行的「必须项」仍包含 **`KALLSYMS`**，而 `slim.config` 第 73 行把 `KALLSYMS` **关闭**（`# CONFIG_KALLSYMS is not set`）。
+- 按当前两份配置合并后的 `.config` 不含 `CONFIG_KALLSYMS=y` → 下次构建会在必须项校验处 **`exit 1`**。
+- 处理：二选一 —— 从必须项清单删掉 `KALLSYMS`（推荐，与体积优先一致），或不再关它（但会重新超体积）。
+
+### 9.5 其它
+
+- 看门狗想让狗真正值班：装一个 `watchdog` 服务即可，不装不影响系统。
+- 网络模式（副路由改 AP）等方便再动，属"先跑通最重要"的下游优化。
+
+---
+
+## 10. 纪律与踩坑清单
+
+### 10.1 配置与构建纪律
+
+1. `kernel.config` 只写启用、`slim.config` 只写关闭，两层**零重叠**，否则「配置分层纪律自检」直接中止构建。
+2. 符号名一律以内核 Kconfig 为准，不写树里不存在的国科私有符号（`CLK_GK6323V100C`、`RESET_GK6323`、`ARCH_GK6323`、`CGROUPS_V2` 等），写了会被 `olddefconfig` 丢弃并触发误报。
+3. 补丁库 `new_patches` 只覆盖 mv100/cv200/mv200/mv200h，**不含 gk6323**；gk6323 寄存器基址 = mv200 + `0xf0000000`。
+4. **`Image` 只装 `=y` 的代码**，`=m` 模块对体积零贡献 —— 别拿 `*.ko` 当裁剪依据。
+5. 基于"最后一次成功编译通过"的原版工作流做**最小增量修改**，禁止重写。
+
+### 10.2 脚本坑（改工作流时勿犯）
+
+1. `set -euo pipefail` 下的管道赋值 `VAR="$(… | grep …)"`、`VAR="$(… | head -1)"` 在零匹配/SIGPIPE 时返回非零会当场杀步骤 → 赋值末尾补 `|| true`。
+2. `yes "" | make olddefconfig` 不可用（olddefconfig 非交互、不读 stdin，`yes` 收 SIGPIPE）→ 直接 `make olddefconfig`。
+3. 无值标志（`clk_ignore_unused`、`rootwait`）不能用 `k=` 去匹配。
+4. dtb 头字段一律**大端**：`od` 默认按主机字节序会读错，须 `--endian=big`。
+5. 16 KiB 窗口：dtb 超窗口会被截断、开机红灯循环；`dtc` 不要加 `-@`。
+
+### 10.3 已作废的旧结论（勿再引用）
+
+| 旧结论 | 现状 |
+| --- | --- |
+| "真机 2 GiB"（`GK6323V100C基线/库结构与约定.md` 第七节第 6 点） | **作废**：真机 1 GiB，见 §5.5 |
+| 自动重启 = SP805 看门狗 / companion MPU GPIO110 复位 | 作废：真因是 memory 节点 2GiB/1GiB 错配 |
+| cgroup 问题 = 内核控制器被裁 / `CONFIG_CGROUP_V2` | 作废：内核侧正常，根因是 rootfs fstab 的 `psysfs` 拼写错误 |
+| 崩溃重启 = CIFS 认证路径命中 | 收窄命中路径无效，已整条改 NFS v3 |
+
+---
+
+## 附录 A：变更时间线（摘要）
+
+| 时间 | 事件 |
+| --- | --- |
+| 2026-11-16 ~ 11-19 | 前期平台摸索（mv300/mv100 参考、补丁库、dtb 窗口、体积实验） |
+| 2026-11-20 | 假符号 `CLK_GK6323V100C` 导致构建中止 → 修正必须项 |
+| 2026-11-21 ~ 11-22 | CRG 门控/复位驱动成型；dts 加入 `goke,gk6323v100c-crg` |
+| 2026-11-23 | 网络/PHY 路（femac MDIO 地址、PHY 复位） |
+| 2026-11-24 | 放弃 CIFS 改 NFS v3；修 fstab `psysfs`；体积压缩（清 KALLSYMS/BPF/PSI） |
+| 2026-11-25 | 修 `CONFIG_CGROUPS_V2` 假符号；rootfs 切 Trixie |
+| 2026-11-29 | 内存 2GiB→1GiB dts 定案并实测通过（扫库 6m58s 无重启） |
+| 2026-11-30 | eMMC 提速（加 `cap-mmc-highspeed`）、USB PHY 节点、看门狗 periphid 三项定案并实测通过 |
+
+## 附录 B：设备树副本指纹（区分基线）
+
+| 文件 | 行数 | md5(前 12) | 说明 |
+| --- | --- | --- | --- |
+| `gk6323v100c-chaoge-z71a.dts` | **494** | `f9f21a1d4aa2` | **本次交付的最终合并版**（1G + eMMC + USB PHY + 看门狗 + i2c0/1） |
+| `gk6323v100c-chaoge-z71a-1G.dts` | 383 | `f40e9bcd386a` | 上一版：仅内存修正 |
+| `repo_cur/… && GK6323V100C-kernel/dts/…` | 294 | `851e3ebfcd6d` | 仓库当前线（CRG 版），内存仍 2GiB |
+| `gk6323v100c-chaoge-z71a.dts.bak` | 376 | `b2a38f02f9f4` | 历史备份 |
+| `gk6323v100c-cru-fixed.dts` | 433 | `25a376e8e929` | CRU fixed-clock 线 |
+
+> 交付时**只认 `f9f21a1d…`（494 行）这一份**；其余为历史分叉，勿混用。
