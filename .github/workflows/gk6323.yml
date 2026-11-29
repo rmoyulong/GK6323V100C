@@ -77,7 +77,7 @@ jobs:
       UIMAGE_ENTRYADDR: "0x02000000"
       # 本仓库自带的板级设备树（逐项取自真机，不再用补丁库的 mv200h 板级）
       BOARD_DTS: dts/gk6323v100c-mediabox-q7.dts.dts
-      TARGET_DTB: gk6323v100c-chaoge-z71a.dtb
+      TARGET_DTB: gk6323v100c-mediabox-q7.dtb
       # 单板配置层
       FRAGMENT: kernel.config
       # 实机分区：boot 起始 112M、长 60M；dtbo 起始 50M、长 2M
