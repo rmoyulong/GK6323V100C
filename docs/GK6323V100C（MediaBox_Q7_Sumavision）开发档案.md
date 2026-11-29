@@ -2,7 +2,8 @@
 
 > **冻结日期**：2026-11-30
 > **项目状态**：可用。Debian Trixie + Lyrion Music Server 已长期稳定运行。
-> **适用板卡**：国科微 GK6323V100C 方案整机，整机型号 ChaoGe Z71A，**1 GiB 内存版**。
+> **适用整机**：数码视讯 **MediaBox Q7**（Sumavision Q7，国科微 GK6323V100C 方案），**1 GiB（LPDDR4X，单颗）+ 8 GB eMMC**。
+> **关于“朝歌 Z71A”**：那是**内核原作者使用的开发板**（朝歌 Z71A / EC-MA01，规格 **2 GiB + 32 GB**），本档设备树基线取自它，也正是“memory 节点写死 2 GiB”的来源。**它不是这台盒子本身**，两者切勿混为一谈。
 
 本文档用于交接。凡涉及路径、文件名、分区、地址、配置分层，一律以本档与仓库原文为准，不再凭记忆或旧版本改写。
 
@@ -10,7 +11,7 @@
 
 ## 0. 一句话总结
 
-把一台原厂 Android 机顶盒改成跑**主线 Linux 7.4-rc3 + Debian Trixie** 的音乐服务器（Lyrion Music Server）。
+把一台原厂 Android 机顶盒（**数码视讯 MediaBox Q7**）改成跑**主线 Linux 7.4-rc3 + Debian Trixie** 的音乐服务器（Lyrion Music Server）。
 五个"整机不能用"的硬故障已全部解决：**扫库即重启、systemd 服务全线起不来、eMMC 慢、USB 声卡不认、看门狗告警**。
 两处已知放弃/未决：板载 ES8316 codec（i2c2 总线不通）、eMMC DDR50（需配套写 CRU 时钟驱动）。
 
@@ -35,6 +36,7 @@
 
 | 项目 | 实测值 | 依据 |
 | --- | --- | --- |
+| 整机型号 | 数码视讯 MediaBox Q7（Sumavision Q7） | 用户确认；公开资料同为 GK6323V100C / 1G 内存 + 8G eMMC 方案 |
 | SoC | 国科微 GK6323V100C | 整机丝印、原厂 dtbo |
 | CPU | 4×Cortex-A55 | 设备树、`/proc/cpuinfo` |
 | 中断控制器 | GICv3（GICD `0xf1000000` / GICR `0xf1040000`） | 非 GIC-400 |
@@ -100,7 +102,7 @@ GK6323V100C
 │   └── troubleshooting.md
 ├── dts/
 │   ├── check-dts.py                    # 设备树静态校验
-│   └── gk6323v100c-chaoge-z71a.dts     # 板级设备树（逐项取自真机）
+│   └── gk6323v100c-chaoge-z71a.dts     # 板级设备树（文件名沿用开发板名，内容按 MediaBox Q7 实机校正）
 ├── .github/workflows/gk6323.yml        # 主构建工作流
 ├── .github/workflows/create_trixie_rootfs.yaml   # rootfs 生成
 ├── kernel.config                       # 功能配置层（只写启用项）
@@ -184,7 +186,7 @@ GK6323V100C
 ### 5.5 整机随机自动重启 —— 根因：设备树写死 2GiB vs 物理 1GiB ★核心
 
 - **现象**：`memtester 1536`、`dd` 写 2GiB 文件、扫曲库——全都是"一秒即挂"；而 `memtester 384`（不越线）一直通过。
-- **判定过程（纠正过两次）**：先误判为 SP805 看门狗 deferred probe → 再误判为 companion MPU 经 `/system/reset3716` 驱动 GPIO110 硬复位（此依据来自 `990-09-…bench-notes.patch`，原厂把 WDTCONTROL 留 0）→ **最终确认是真因**：设备树 `memory@0` 写死 **2 GiB**，而板上物理只有 **1 GiB**；内核按 2GiB 建线性映射，用量一越过 1GiB 就访问不存在的物理地址 → 整机瞬间复位。
+- **判定过程（纠正过两次）**：先误判为 SP805 看门狗 deferred probe → 再误判为 companion MPU 经 `/system/reset3716` 驱动 GPIO110 硬复位（此依据来自 `990-09-…bench-notes.patch`，原厂把 WDTCONTROL 留 0）→ **最终确认是真因**：设备树 `memory@0` 写死 **2 GiB**，而板上物理只有 **1 GiB**（这个 2 GiB 是照抄原作者的**朝歌 Z71A 开发板**，那台是 2 GiB + 32 GB；本机 MediaBox Q7 只有 1 GiB）；内核按 2GiB 建线性映射，用量一越过 1GiB 就访问不存在的物理地址 → 整机瞬间复位。
 - **为什么 `mem=1G` 不管用**：arm64 上**设备树 memory 节点的范围优先于命令行 `mem=`**。只要节点还写着 2GiB，`mem=1G` 被忽略（实测 `free -h` 仍是 1.9Gi）。
 - **改动（dts）**：
   - `memory@0` 的 `reg` 由 `0x80000000` 改为 `0x40000000`（2GiB → 1GiB）。
@@ -365,7 +367,7 @@ systemctl status squeezeboxserver
 
 | 旧结论 | 现状 |
 | --- | --- |
-| "真机 2 GiB"（`GK6323V100C基线/库结构与约定.md` 第七节第 6 点） | **作废**：真机 1 GiB，见 §5.5 |
+| "真机 2 GiB"（`GK6323V100C基线/库结构与约定.md` 第七节第 6 点） | **作废**：那是朝歌 Z71A 开发板（2 GiB）的规格；本机 MediaBox Q7 实为 1 GiB，见 §5.5 |
 | 自动重启 = SP805 看门狗 / companion MPU GPIO110 复位 | 作废：真因是 memory 节点 2GiB/1GiB 错配 |
 | cgroup 问题 = 内核控制器被裁 / `CONFIG_CGROUP_V2` | 作废：内核侧正常，根因是 rootfs fstab 的 `psysfs` 拼写错误 |
 | 崩溃重启 = CIFS 认证路径命中 | 收窄命中路径无效，已整条改 NFS v3 |
@@ -384,6 +386,7 @@ systemctl status squeezeboxserver
 | 2026-11-25 | 修 `CONFIG_CGROUPS_V2` 假符号；rootfs 切 Trixie |
 | 2026-11-29 | 内存 2GiB→1GiB dts 定案并实测通过（扫库 6m58s 无重启） |
 | 2026-11-30 | eMMC 提速（加 `cap-mmc-highspeed`）、USB PHY 节点、看门狗 periphid 三项定案并实测通过 |
+| 2026-11-30 | 设备身份校正：本机为数码视讯 MediaBox Q7（1 GiB）；朝歌 Z71A 系原作者的 2 GiB 开发板 |
 
 ## 附录 B：设备树副本指纹（区分基线）
 
@@ -396,3 +399,5 @@ systemctl status squeezeboxserver
 | `gk6323v100c-cru-fixed.dts` | 433 | `25a376e8e929` | CRU fixed-clock 线 |
 
 > 交付时**只认 `f9f21a1d…`（494 行）这一份**；其余为历史分叉，勿混用。
+>
+> 文件名里的 `chaoge-z71a` 沿用内核原作者的开发板命名，实际对应本机 **数码视讯 MediaBox Q7**（1 GiB）。
