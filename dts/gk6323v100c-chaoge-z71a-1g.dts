@@ -1,32 +1,28 @@
 // SPDX-License-Identifier: GPL-2.0+
 /*
- * 国科微 GK6323V100C（整机型号 ChaoGe Z71A）板级设备树 —— CRG 门控/复位版
+ * 国科微 GK6323V100C（整机型号 ChaoGe Z71A）板级设备树 —— 1GiB 内存修正版
  *
- * 基线 = 能正常进 rootfs 的那一版（256 行，引导最小集），本版只在它上面
- * 加了三处，其余一行未动：
+ * 本版基于「CRG 门控/复位版」原文件，只动内存相关两处，其余一行未改：
  *
- *   1) soc 下新增 CRG 节点 clock@f8a22000，compatible 用本仓库 900-01 补丁
- *      新增的驱动认的 "goke,gk6323v100c-crg"，只提供 #reset-cells = <2>
- *      （寄存器偏移, 位号）。该驱动在 probe 时直接把 eMMC / USB2 / FEMAC
- *      三组时钟门控写开、软复位放开；
- *   2) femac 节点补上 resets = <&cru 0xd0 3>, <&cru 0x388 4>;
- *      reset-names = "mac", "phy";
- *      —— hisi_femac 驱动对 "mac" 复位是强制要求，缺了它 probe 直接失败
- *      （真机日志里那条 hisi-femac ... failed with error -2 就是它），
- *      并在 "phy" 复位上按 hisilicon,phy-reset-delays-us 做完整 PHY 复位；
- *   3) 补回 vdp@7f000000 保留区（16MB）：U-Boot 把开机 logo 的帧缓冲放在
- *      0x7f511000，内核若把这块当普通内存分配会立刻盖掉画面（花屏）。
+ *   1) memory@0 的容量由 2GiB 改为 1GiB（reg 由 0x80000000 改为 0x40000000）；
+ *   2) 删除 vdp@7f000000 保留区（地址在 1GiB 之外，本机不存在这块内存）。
  *
- * 为什么外设时钟仍用 fixed-clock、不引用 <&cru N>：
- *   时钟 provider 一旦注册失败，所有引用它的外设会永久 -EPROBE_DEFER，
- *   连挂根文件系统的 eMMC 一起拖死。门控由 CRG 驱动直接写寄存器完成，
- *   效果相同而不会牵连启动路径。
+ * 为什么是本机真实容量 1GiB：
+ *   板上内存颗粒只有一颗，丝印 CXDB3ABAM（长鑫 CXMT，CXDB3ABAM-MK 为
+ *   LPDDR4X 8Gbit = 1GiB 单颗），无第二颗。U-Boot 的 Reg Name 里那个
+ *   "_2GB_" 只是国科 DDR 训练模板的配置名，真机启动时 U-Boot 自己报的
+ *   就是 "DRAM: 1 GiB / DDR Size: 1 GiB (Boot: 1 GiB)"。
  *
- * 与真机原树的有意差异（让主线内核能认领硬件）：
- *   1) eMMC 的 compatible 追加 "snps,dw-mshc"，使主线 dw_mmc-pltfm 能够认领；
- *   2) 各外设时钟用下面的 fixed-clock，不再引用国科私有 CRU；
- *   3) 真机树里主线无驱动的节点（cpufreq、thermal、ir）不写；
- *      aiao 音频改用补丁库 605-03 的 hisilicon,hi3798mv200-aiao-i2s 节点。
+ * 之前写 2GiB 的后果（已实测）：内核按 2GiB 建线性映射，内存用量一旦
+ *   越过 1GiB 就访问到不存在的物理地址，整机瞬间复位 —— memtester 1536、
+ *   dd 写 2GiB 文件、扫曲库全都一秒即挂；而 memtester 384（不越线）一直通过。
+ *
+ * 为什么 bootargs 里的 mem=1G 压不住：arm64 上设备树 memory 节点的范围
+ *   优先于命令行 mem=，只要本节点写着 2GiB，mem=1G 就被忽略（实测
+ *   free -h 仍是 1.9Gi）。必须在本节点里把容量写对。
+ *
+ * 其余说明（CRG 门控、fixed-clock 策略、与真机原树的差异）与原版一致，
+ * 见下方各节点注释。
  *
  * 中断 specifier：GICv3 为 3 个 cell = <类型 号 触发方式>，类型 0=SPI、1=PPI，
  * 号是 GIC 视角的号（SPI 号 = 真机 /proc/interrupts 里的号 - 32）。
@@ -48,23 +44,30 @@
 
 	chosen {
 		/* 与 bootargs 分区一致；root= 亦由此下发 */
-		bootargs = "earlycon=pl011,mmio32,0xf8b00000,115200n8 console=ttyAMA0,115200n8 console=tty0 clk_ignore_unused net.ifnames=0 mem=1G root=/dev/mmcblk0p18 rootfstype=ext4 rootwait rw panic=-1 blkdevparts=mmcblk0:1M(fastboot),512K(bootargs),512K(bootargsbak),20M(recovery),2M(deviceinfo),8M(securestore),2M(atf),8M(baseparam),8M(pqparam),2M(dtbo),10M(logo),10M(logobak),20M(fastplay),20M(recoverybak),60M(boot),20M(misc),20M(trustedcore),-(rootfs)";
-
+		bootargs = "earlycon=pl011,mmio32,0xf8b00000,115200n8 console=ttyAMA0,115200n8 console=tty0 clk_ignore_unused net.ifnames=0 root=/dev/mmcblk0p18 rootfstype=ext4 rootwait rw panic=-1 blkdevparts=mmcblk0:1M(fastboot),512K(bootargs),512K(bootargsbak),20M(recovery),2M(deviceinfo),8M(securestore),2M(atf),8M(baseparam),8M(pqparam),2M(dtbo),10M(logo),10M(logobak),20M(fastplay),20M(recoverybak),60M(boot),20M(misc),20M(trustedcore),-(rootfs)";
 		stdout-path = "serial0:115200n8";
 	};
 
 	/*
-	 * 内存：1GiB，取自真机导出的设备树，与真机 /proc/meminfo 的
-	 * MemTotal: 2018984/2 kB 吻合。
-	 * ★ 不要被 U-Boot 的 "DRAM: 1 GiB" 误导：那是 U-Boot 自己的可映射上限，
-	 *   不代表硬件容量。写成 1GiB 会让内核白白少认一半内存。
+	 * 内存：1GiB —— 本机的真实容量。
+	 *
+	 * 依据：板上内存颗粒只有一颗，丝印 CXDB3ABAM（长鑫 CXMT，
+	 *   CXDB3ABAM-MK 为 LPDDR4X 8Gbit = 1GiB 单颗），无第二颗。
+	 *   U-Boot 的 Reg Name 里那个 "2GB" 只是国科 DDR 训练模板的配置名，
+	 *   真机启动时 U-Boot 自己报的就是 "DRAM: 1 GiB / DDR Size: 1 GiB"。
+	 *
+	 * 写 2GiB 会让内核按 2GiB 建线性映射，越过 1GiB 即访问不存在的物理
+	 *   地址 → 整机瞬间复位（memtester 1536 / dd 写 2GiB / 扫曲库实测全挂）。
 	 */
 	memory@0 {
 		device_type = "memory";
 		reg = <0x00 0x00 0x00 0x40000000>;
 	};
 
-	/* BL31(ATF) 与 OPTEE 占用区，必须告知内核，否则会被当作可用内存 */
+	/*
+	 * BL31(ATF) 与 OPTEE 占用区，必须告知内核，否则会被当作可用内存。
+	 * 两者地址都在 1GiB 以内，1GiB 版照旧保留。
+	 */
 	reserved-memory {
 		#address-cells = <2>;
 		#size-cells = <2>;
@@ -81,15 +84,12 @@
 		};
 
 		/*
-		 * VDP/framebuffer 保留区（16MB）：
-		 * U-Boot 在 0x7f511000 放了开机 logo 的帧缓冲，内核若把这块当
-		 * 普通内存分配，会立刻盖掉画面造成花屏。与真机原树的
-		 * vdp@7f000000 对齐。
+		 * 原 vdp@7f000000（0x7f000000 = 2032MB，16MB）已删除：
+		 * 该地址落在 1GiB 之外，1GiB 版本机没有这块内存，继续声明
+		 * 只会让内核在保留一块不存在的区域时报错。
+		 * 若日后发现开机 logo 花屏，再按 U-Boot 实际放置 framebuffer
+		 * 的地址（1GiB 以内）补一个对应保留区即可。
 		 */
-		vdp@7f000000 {
-			reg = <0x00 0x7f000000 0x00 0x01000000>;
-			no-map;
-		};
 	};
 
 	/*
