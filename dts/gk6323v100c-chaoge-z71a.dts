@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0+
 /*
  * 国科微 GK6323V100C（整机型号 ChaoGe Z71A）板级设备树
- *   —— 1GiB 内存 + eMMC 速率 + USB2 PHY 修正版
+ *   —— 1GiB 内存 + eMMC 速率 + USB2 PHY + SP805 看门狗 修正版
  *
  * 基线是「CRG 门控/复位版」，相对它共四处改动：
  *
@@ -10,9 +10,13 @@
  *   3) eMMC 增加 cap-mmc-highspeed、去掉写错的 mmc-ddr-1_8v，
  *      卡时钟由 25MHz 提到 50MHz（写速 10.6MB/s → 约 2 倍）；
  *   4) 新增 usb2_phy1 节点，OHCI/EHCI 补上 phys 引用，
- *      修 USB 声卡枚举超时（device descriptor read/64, error -62）。
+ *      修 USB 声卡枚举超时（device descriptor read/64, error -62）；
+ *   5) 看门狗补上 arm,primecell-periphid，消除
+ *      "amba f8a2c000.watchdog: deferred probe pending"；
+ *   6) 放出 i2c0 / i2c1 两条总线，便于用 i2cdetect 定位板载
+ *      ES8316 / PCF8563 究竟挂在哪条线上。
  *
- * 3) 4) 的依据与验证方法见对应节点的注释。
+ * 3)~6) 的依据与验证方法见对应节点的注释。
  *
  * 为什么是本机真实容量 1GiB：
  *   板上内存颗粒只有一颗，丝印 CXDB3ABAM（长鑫 CXMT，CXDB3ABAM-MK 为
@@ -223,6 +227,34 @@
 			clock-names = "uartclk", "apb_pclk";
 		};
 
+		/*
+		 * i2c0 / i2c1：原厂 dtbo 里三条 I2C 都是 okay，本机此前只留了
+		 * i2c2，于是无法用 i2cdetect 去扫另外两条线。放出它们只是多两个
+		 * 空总线，用途是定位板载 ES8316 / PCF8563 究竟挂在哪条线上
+		 * （它们在 i2c2 上均不应答，见 i2c2 节点注释）。
+		 */
+		i2c0: i2c@f8b10000 {
+			compatible = "hisilicon,hix5hd2-i2c";
+			reg = <0xf8b10000 0x1000>;
+			interrupts = <0 38 4>;
+			clocks = <&clk_50m>;
+			clock-names = "apb_pclk";
+			clock-frequency = <100000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+
+		i2c1: i2c@f8b11000 {
+			compatible = "hisilicon,hix5hd2-i2c";
+			reg = <0xf8b11000 0x1000>;
+			interrupts = <0 39 4>;
+			clocks = <&clk_50m>;
+			clock-names = "apb_pclk";
+			clock-frequency = <100000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+
 		/* 板载 RTC：PCF8563 挂在 i2c2 上，地址 0x51 */
 		i2c2: i2c@f8b12000 {
 			compatible = "hisilicon,hix5hd2-i2c";
@@ -275,10 +307,15 @@
 			 *
 			 * 声明 cap-mmc-highspeed 后卡时钟提到 50MHz（总线 25MB/s，约 2 倍）。
 			 * 3.3V 下还能再上一档 DDR50（= U-Boot 已跑到的档位，总线
-			 * 104MB/s），但那要主线 hisilicon dw_mmc 驱动
-			 * （compatible hisilicon,hi3798mv200-dw-mshc，
-			 *   CONFIG_MMC_DW_HI3798MV200=y）才会去写 DDR 寄存器，
-			 * 不在本文件范围内，见仓库说明第二步。
+			 * 104MB/s），但只换 compatible 没用：主线 hisilicon dw_mmc
+			 * （hisilicon,hi3798mv200-dw-mshc）要求 4 路时钟
+			 * （ciu/biu/ciu-sample/ciu-drive），其中 ciu 是只提供
+			 * 25/50/100/150/200MHz 的 mux，sample/drive 还要能吃
+			 * clk_set_phase —— 也就是说必须先有一个真正的 CRU 时钟
+			 * provider。本仓库的 CRG 驱动按设计不注册时钟 provider
+			 * （见其文件头注释：一旦绑不上，引用它的外设会连带 eMMC
+			 * 一起永久 -EPROBE_DEFER）。所以 DDR50 属于「要配套做 CRU
+			 * 时钟驱动」的工程，不在本文件范围内。
 			 */
 			cap-mmc-highspeed;
 			disable-wp;
@@ -409,10 +446,21 @@
 			phys = <&usb2_phy1_port0>, <&usb2_phy1_port1>;
 		};
 
-		/* SP805 看门狗：也是 panic 后重启的复位通道 */
+		/*
+		 * SP805 看门狗：也是 panic 后重启的复位通道。
+		 *
+		 * ★ arm,primecell-periphid 必须显式写。这颗 SoC 没有实现
+		 *   primecell 的 ID 寄存器（主线 hi3798mv200.dtsi 对该节点的
+		 *   原话就是 "arm primecell periphid registers are not
+		 *   implemented for this SoC"），AMBA 读不到 ID 就认不了设备，
+		 *   sp805 驱动 probe 永久返回 -EPROBE_DEFER，dmesg 里始终挂着
+		 *     amba f8a2c000.watchdog: deferred probe pending: (reason unknown)
+		 *   本机原厂 dtbo 与主线 mv200 dtsi 都写 <0x00141805>，照抄即可。
+		 */
 		watchdog@f8a2c000 {
 			compatible = "arm,sp805-wdt", "arm,primecell";
 			reg = <0xf8a2c000 0x1000>;
+			arm,primecell-periphid = <0x00141805>;
 			clocks = <&clk_24m>;
 			clock-names = "apb_pclk";
 			clock-frequency = <24000000>;
