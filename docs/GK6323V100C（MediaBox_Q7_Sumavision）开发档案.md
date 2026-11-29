@@ -4,6 +4,7 @@
 > **项目状态**：可用。Debian Trixie + Lyrion Music Server 已长期稳定运行。
 > **适用整机**：数码视讯 **MediaBox Q7**（Sumavision Q7，国科微 GK6323V100C 方案），**1 GiB（LPDDR4X，单颗）+ 8 GB eMMC**。
 > **关于“朝歌 Z71A”**：那是**内核原作者使用的开发板**（朝歌 Z71A / EC-MA01，规格 **2 GiB + 32 GB**），本档设备树基线取自它，也正是“memory 节点写死 2 GiB”的来源。**它不是这台盒子本身**，两者切勿混为一谈。
+> **设备树两份**：`dts/gk6323v100c-mediabox-q7.dts`（本机 1 GiB，**构建与刷机用**）与 `dts/gk6323v100c-chaoge-z71a.dts`（2 GiB 开发板参照版，**不参与构建**）；两份内容一致，只在 `memory@0` 容量与 vdp 保留区上有差别。
 
 本文档用于交接。凡涉及路径、文件名、分区、地址、配置分层，一律以本档与仓库原文为准，不再凭记忆或旧版本改写。
 
@@ -102,7 +103,8 @@ GK6323V100C
 │   └── troubleshooting.md
 ├── dts/
 │   ├── check-dts.py                    # 设备树静态校验
-│   └── gk6323v100c-chaoge-z71a.dts     # 板级设备树（文件名沿用开发板名，内容按 MediaBox Q7 实机校正）
+│   ├── gk6323v100c-mediabox-q7.dts     # ★ 本机构建用（1 GiB），产物 gk6323v100c-mediabox-q7.dtb
+│   └── gk6323v100c-chaoge-z71a.dts     # 2 GiB 开发板参照版，仅留档，不参与构建
 ├── .github/workflows/gk6323.yml        # 主构建工作流
 ├── .github/workflows/create_trixie_rootfs.yaml   # rootfs 生成
 ├── kernel.config                       # 功能配置层（只写启用项）
@@ -119,13 +121,14 @@ GK6323V100C
 | 内核仓库 | `https://github.com/torvalds/linux.git` |
 | 兜底 KERNEL_VERSION / BASE_SHA | `7.4-rc3` / `19d1b4de6d37bccecc3ad9144d279f1baa405eb1` |
 | uImage 加载/入口地址 | `0x02000000` |
+| BOARD_DTS / TARGET_DTB | `dts/gk6323v100c-mediabox-q7.dts` / `gk6323v100c-mediabox-q7.dtb` |
 | boot 分区 | `/dev/mmcblk0p15`（112M，长 60M） |
 | dtbo 分区 | `/dev/mmcblk0p10`（50M，长 2M） |
 | **镜像体积门限** | `BOOT_IMAGE_MAX_MB: "14"`（当前值，详见 §5.10） |
 
 ### 3.4 产物七项
 
-`boot.img`、`Image`、`gk6323v100c-chaoge-z71a.dtb`、`dtbo.img`、`modules.tar.gz`、`config-<KREL>`、`sha256sums.txt`
+`boot.img`、`Image`、`gk6323v100c-mediabox-q7.dtb`、`dtbo.img`、`modules.tar.gz`、`config-<KREL>`、`sha256sums.txt`
 
 - `boot.img` = `Image + dtb` 拼接后 `mkimage -A arm64 -C none -a 0x02000000 -e 0x02000000`
 - `dtbo.img` = dtb 置于开头 + `0x00` 补齐到正好 **2 MiB**（`truncate -s 2097152` 后 `dd conv=notrunc`），与原厂同格式，TTL 可整块刷 p10
@@ -274,7 +277,7 @@ GK6323V100C
 
 ## 7. 刷机与救砖
 
-1. **替换文件**：把 `gk6323v100c-chaoge-z71a.dts` 放回仓库 `dts/`，随 `boot.img` 重编重刷（dtb 照旧写 p10）。
+1. **替换文件**：把 `gk6323v100c-mediabox-q7.dts` 放回仓库 `dts/`，随 `boot.img` 重编重刷（dtb 照旧写 p10）。
 2. **不改 `bootcmd`、不 `saveenv`**：刷完直接 `reset` 即自动进系统。
 3. **保留 `backup/`**：`uimage.img`（原厂 boot.img）、`dtbo.img`（原厂 dtbo）、`bootargs.img` —— 出问题整块回刷即可。
 4. **U 盘救援**：见同目录 `GK6323V100C_U盘救援系统引导与刷机.md`。
@@ -371,6 +374,7 @@ systemctl status squeezeboxserver
 | 自动重启 = SP805 看门狗 / companion MPU GPIO110 复位 | 作废：真因是 memory 节点 2GiB/1GiB 错配 |
 | cgroup 问题 = 内核控制器被裁 / `CONFIG_CGROUP_V2` | 作废：内核侧正常，根因是 rootfs fstab 的 `psysfs` 拼写错误 |
 | 崩溃重启 = CIFS 认证路径命中 | 收窄命中路径无效，已整条改 NFS v3 |
+| 工作流把“真机 2 GiB”写进内存校验（`MEMSZ -ne 2147483648`） | **作废**：本机物理 1 GiB，期望值已改 `1073741824`，见 §5.5 |
 
 ---
 
@@ -387,17 +391,19 @@ systemctl status squeezeboxserver
 | 2026-11-29 | 内存 2GiB→1GiB dts 定案并实测通过（扫库 6m58s 无重启） |
 | 2026-11-30 | eMMC 提速（加 `cap-mmc-highspeed`）、USB PHY 节点、看门狗 periphid 三项定案并实测通过 |
 | 2026-11-30 | 设备身份校正：本机为数码视讯 MediaBox Q7（1 GiB）；朝歌 Z71A 系原作者的 2 GiB 开发板 |
+| 2026-11-30 | 设备树拆两份：`mediabox-q7.dts`（1 GiB，构建用）/ `chaoge-z71a.dts`（2 GiB，参照）；工作流 `BOARD_DTS`/`TARGET_DTB` 随之内聚，内存校验由 2 GiB 改为 1 GiB |
 
 ## 附录 B：设备树副本指纹（区分基线）
 
 | 文件 | 行数 | md5(前 12) | 说明 |
 | --- | --- | --- | --- |
-| `gk6323v100c-chaoge-z71a.dts` | **494** | `f9f21a1d4aa2` | **本次交付的最终合并版**（1G + eMMC + USB PHY + 看门狗 + i2c0/1） |
-| `gk6323v100c-chaoge-z71a-1G.dts` | 383 | `f40e9bcd386a` | 上一版：仅内存修正 |
-| `repo_cur/… && GK6323V100C-kernel/dts/…` | 294 | `851e3ebfcd6d` | 仓库当前线（CRG 版），内存仍 2GiB |
-| `gk6323v100c-chaoge-z71a.dts.bak` | 376 | `b2a38f02f9f4` | 历史备份 |
-| `gk6323v100c-cru-fixed.dts` | 433 | `25a376e8e929` | CRU fixed-clock 线 |
+| `dts/gk6323v100c-mediabox-q7.dts` | **499** | `922b6afbe5a3` | **★ 本机构建/刷机用**（1 GiB + eMMC 高速档 + USB2 PHY + 看门狗 periphid + i2c0/1） |
+| `dts/gk6323v100c-chaoge-z71a.dts` | 500 | `f3dfa74544c6` | 2 GiB 开发板参照版，仅留档；与上一行只差 `memory@0` 与 vdp 保留区 |
+| `gk6323v100c-chaoge-z71a-1G.dts` | 383 | `f40e9bcd386a` | 历史：仅内存修正 |
+| `gk6323v100c-chaoge-z71a.dts.{bak,macbak}` | 376 | `b2a38f02f9f4` / `81e465bf08e6` | 历史备份（2 GiB + vdp，未含本轮 eMMC/USB/看门狗/i2c 修复） |
+| `gk6323v100c-cru-fixed.dts` | 433 | `25a376e8e929` | CRU fixed-clock 线（历史） |
+| `repo_cur/… && GK6323V100C-kernel/dts/…` | 294 | `851e3ebfcd6d` | 仓库旧线（CRG 版），内存仍 2 GiB |
 
-> 交付时**只认 `f9f21a1d…`（494 行）这一份**；其余为历史分叉，勿混用。
+> 构建与刷机**只认 `922b6afbe5a3`（499 行，`gk6323v100c-mediabox-q7.dts`）这一份**；其余为参照/历史分叉，勿混用。
 >
-> 文件名里的 `chaoge-z71a` 沿用内核原作者的开发板命名，实际对应本机 **数码视讯 MediaBox Q7**（1 GiB）。
+> 两份现役 dts 的差别只有 `memory@0`（`0x40000000` / `0x80000000`）与 vdp 保留区；文件名里的 `chaoge-z71a` 沿用内核原作者的开发板命名。

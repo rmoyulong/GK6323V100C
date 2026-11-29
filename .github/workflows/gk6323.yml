@@ -9,21 +9,22 @@ name: GK6323V100C 主线内核自动构建
 # 与 hisi.yml 的差别只有 5 处，其余照搬：
 #   1) ARCH=arm64，交叉工具链 aarch64-linux-gnu-
 #   2) 内核是 arch/arm64/boot/Image，uImage 用 -A arm64 打包
-#   3) 设备树用它自己那份（dts/gk6323v100c-chaoge-z71a.dts，逐项取自
+#   3) 设备树用它自己那份（dts/gk6323v100c-mediabox-q7.dts，逐项取自
 #      真机），追加到内核镜像末尾，追加处校验魔数 d00dfeed；同时把
 #      该 dtb 单独放进 Release，必须写入 dtbo 分区（/dev/mmcblk0p10）
 #   4) 单板配置多一项 CONFIG_SND_USB_AUDIO=m —— 本仓库存在的理由
 #   5) 刷写分区：boot = /dev/mmcblk0p15（60M，起始 112M）
 #
 # 基线（与 mv100 仓库逐字一致）：
-#   KERNEL_VERSION = 7.4-rc4
+#   KERNEL_VERSION = 7.4-rc3
 #   BASE_SHA       = 19d1b4de6d37bccecc3ad9144d279f1baa405eb1
 # 注意：下面 env 里的两个值是**兜底值**。流水线会先拉补丁库、读它自己的
 # baseline 文件，以库里的值为准 —— 补丁库更新后不必再改本文件。
 #
 # 三点必须知道的事（详见 README）：
 #   a) 这台不是海思 MV200H。真机实测为 4×Cortex-A55 + GICv3 +
-#      国科私有 CRU，所以设备树用仓库自带的 gk6323v100c-chaoge-z71a.dts，
+#      国科私有 CRU，所以设备树用仓库自带的 gk6323v100c-mediabox-q7.dts
+#      （本机 1GiB；另一份 chaoge-z71a.dts 是 2GiB 开发板参照版，不构建），
 #      **不再**用补丁库里海思 A53 的 mv200h 板级 dts（用错会红灯循环重启）。
 #   b) 本基线是主线内核，不是作者那版国科 BSP 内核（6.18.46-gk6323-debian）。
 #      产出内核版本号因此是 7.4.x，模块装到 /lib/modules/7.4.x 下 ——
@@ -70,13 +71,15 @@ jobs:
       # 补丁仓库（与 hi3798mv100 用同一个库；本机只取其 i2c/femac 等共用 IP 修正）
       PATCHES_REPO: https://github.com/rmoyulong/histb-mainline_patches
       # 兜底值；会被补丁库 baseline 文件里的实际值覆盖（见「拉取补丁仓库并读取基线」）
-      PATCHES_BASE_SHA: a4d7daea71be591034445c17d4d81132a1785a12
-      PATCHES_KERNEL_VERSION: 7.4-rc4
+      PATCHES_BASE_SHA: 19d1b4de6d37bccecc3ad9144d279f1baa405eb1
+      PATCHES_KERNEL_VERSION: 7.4-rc3
       # uImage 头内地址，与实机 boot.img 实测一致
       UIMAGE_LOADADDR: "0x02000000"
       UIMAGE_ENTRYADDR: "0x02000000"
       # 本仓库自带的板级设备树（逐项取自真机，不再用补丁库的 mv200h 板级）
-      BOARD_DTS: dts/gk6323v100c-mediabox-q7.dts.dts
+      # ★ 两份 dts 各归其主：mediabox-q7 = 本机（数码视讯 MediaBox Q7，1GiB）构建用；
+      #   chaoge-z71a = 内核原作者那台 2GiB 开发板（朝歌 Z71A）参照版，仅留档、不参与构建。
+      BOARD_DTS: dts/gk6323v100c-mediabox-q7.dts
       TARGET_DTB: gk6323v100c-mediabox-q7.dtb
       # 单板配置层
       FRAGMENT: kernel.config
@@ -172,7 +175,7 @@ jobs:
           fi
 
           # 兼容四种写法：KEY = v / KEY=v / "# KEY = v" / KEY := v
-          #   ★ 补丁库 rc3 起用的是 "KERNEL_VERSION := 7.4-rc4"（make 写法）。
+          #   ★ 补丁库 rc3 起用的是 "KERNEL_VERSION := 7.4-rc3"（make 写法）。
           #     只认 "=" 的正则在它上面取到空串 → 静默回落到本文件底部的兜底值，
           #     「自动读基线」于是形同失效，库里换版本也不会跟着动。
           #   ★ 末尾 || true：baseline 不存在时 sed 返回非零，否则 set -e 直接杀步骤。
@@ -208,7 +211,7 @@ jobs:
           cd linux_build
           git checkout -q "$PATCHES_BASE_SHA"
 
-          # 规范化：7.4.0-rc3 -> 7.4-rc4，使两种写法等价
+          # 规范化：7.4.0-rc3 -> 7.4-rc3，使两种写法等价
           norm() { printf '%s' "$1" | sed -E 's/^([0-9]+\.[0-9]+)\.0/\1/'; }
           ACT="$(make -s kernelversion)"
           EXP="$PATCHES_KERNEL_VERSION"
@@ -715,20 +718,15 @@ jobs:
           scripts/config --enable PARTITION_ADVANCED
           scripts/config --enable MSDOS_PARTITION
           scripts/config --enable CMDLINE_PARTITION
-          # 声音：本仓库的落点仍是 **USB 声卡**（见下方 SND_USB_AUDIO），这条不受影响。
-          # 板载 ES8316 走国科 AIAO 那一路。补丁库 505-03 / 505-04 提供了 AIAO 的
-          # I2S 端口与声卡驱动，符号名逐字核对为 SND_SOC_HISTB_AIAO_I2S 与
-          # SND_SOC_HISTB_AIAO_CARD（**没有** SND_SOC_HISTB_AIAO 这个符号），
-          # 配合 codec SND_SOC_ES8316 才有可能出声。这里一并打开；设备树侧的
-          # AIAO / ES8316 / sound 三个节点已在本版接上。
+          # 声音：本仓库的落点始终是 **USB 声卡**（见下方 SND_USB_AUDIO）。
+          # ★ 2026-11-30：板载 ES8316 已彻底放弃 —— i2c2 上 ES8316(0x10) 与
+          #   PCF8563(0x51) 两颗从设备全部不应答（i2cget 均 Read failed），是总线
+          #   本身不通，非芯片/驱动问题；整块 SND_SOC 由 slim.config 关闭。
+          #   ★★ 本段在 merge 之后执行，若这里再 --enable SND_SOC 一族，会把裁剪层
+          #   刚关掉的整族重新打开（谁后写谁生效），体积裁剪当场作废。故这里只留
+          #   ALSA 骨架 SND；SND_SOC / SND_SOC_ES8316 / SND_SOC_HISTB_AIAO_I2S /
+          #   SND_SOC_HISTB_AIAO_CARD / SND_SIMPLE_CARD 一律不再启用。
           scripts/config --enable SND
-          scripts/config --enable SND_SOC
-          scripts/config --enable SND_SOC_ES8316
-          scripts/config --enable SND_SOC_HISTB_AIAO_I2S
-          scripts/config --enable SND_SOC_HISTB_AIAO_CARD
-          # simple-audio-card：与真机原树一样，板载 ES8316 用 generic 声卡绑定，
-          # 不写 histb 那张专用卡节点。缺了这个符号，sound{} 节点无人认领。
-          scripts/config --enable SND_SIMPLE_CARD
           scripts/config --enable I2C
           # 板载百兆网口（★ 同样先开父菜单 NET_VENDOR_HISILICON，并带上 PHYLIB）
           scripts/config --enable PHYLIB
@@ -785,7 +783,7 @@ jobs:
           scripts/config --enable MODULES
           scripts/config --enable MODULE_UNLOAD
           # ★ NFS v3 客户端：挂载 NAS 音乐目录（2026-11-24 起放弃 CIFS，整条改走 NFS v3）。
-          #   背景：7.4-rc4 主线的 cifs.ko 在 readdir / 接收缓冲路径存在 use-after-free，
+          #   背景：7.4-rc3 主线的 cifs.ko 在 readdir / 接收缓冲路径存在 use-after-free，
           #   LMS 扫描大量音乐文件时命中 Oops（崩溃寄存器 x24 为 SLUB poison 值
           #   0xd0d0d0d0...，崩溃进程是 perl）。关掉 CIFS_MD4 只是收窄命中路径，治不了根；
           #   这里干脆不再编译整套 cifs.ko，直接绕开。
@@ -798,7 +796,7 @@ jobs:
           # ★ cgroup v2：Debian Trixie 的 systemd 257 已移除 cgroup v1 支持，只认统一层级。
           #   ★★ 没有 CONFIG_CGROUPS_V2 这个符号，千万别写它：写了会被 olddefconfig 丢掉，
           #      随后被「必须项」硬校验拦下 —— 2026-11-24 那次 exit 1 就是这么来的。
-          #      7.4-rc4 树自带的 Documentation/admin-guide/cgroup-v2.rst 只要求
+          #      7.4-rc3 树自带的 Documentation/admin-guide/cgroup-v2.rst 只要求
           #      `mount -t cgroup2 none <挂载点>`；参考仓库 hi3798mv100 那份可工作的完整
           #      .config 里也是 CGROUPS=y + 一批控制器本体，通篇没有 CGROUPS_V2。
           #      这棵树把 v1 兼容拆成每控制器可选的 MEMCG_V1 / CPUSETS_V1（默认关）。
@@ -829,6 +827,10 @@ jobs:
           # ★ 这份清单必须与当前内核树里**真实存在**的符号一致。2026-11-20 那次
           #   构建就是被这条清单自己挡下的：里面写了 CLK_GK6323V100C / RESET_GK6323
           #   两个内核树里没有的符号，olddefconfig 丢掉它们、校验立刻中止。
+          # ★ 2026-11-30 起把 KALLSYMS 从本清单移出：它属体积裁剪项，由 slim.config
+          #   第 2 节显式关闭（约 1.8MB，本工程体积第一大户）。留在必须项里正好与裁剪层
+          #   相反，每轮构建都会在这里 exit 1 —— 那是一次都没跑到体积校验的死循环。
+          #   代价：panic/oops 只剩裸地址，须用同一次构建的 System.map 反查（见「整理产物」）。
           for s in ARCH_HISI ARM_GIC_V3 ARM_ARCH_TIMER SERIAL_AMBA_PL011_CONSOLE \
                    MMC_BLOCK MMC_DW_PLTFM \
                    EXT4_FS PARTITION_ADVANCED CMDLINE_PARTITION \
@@ -845,7 +847,7 @@ jobs:
           done
 
           # ★ CIFS 一族必须全部 not set（2026-11-24 起改走 NFS v3）：整套 cifs.ko 不再
-          #   编译，从根上绕开 7.4-rc4 主线 cifs 的 use-after-free（x24=0xd0d0d0... SLUB
+          #   编译，从根上绕开 7.4-rc3 主线 cifs 的 use-after-free（x24=0xd0d0d0... SLUB
           #   poison），LMS 扫描大量音乐文件时不再 panic。SMB_SERVER 也一并关。
           for s in CIFS CIFS_MD4 CIFS_UPCALL CIFS_DFS_UPCALL SMB_SERVER; do
             if grep -qE "^CONFIG_${s}=[ym]$" .config; then
@@ -901,9 +903,7 @@ jobs:
                    USB_EHCI_HCD_PLATFORM USB_OHCI_HCD USB_OHCI_HCD_PLATFORM USB_STORAGE \
                    I2C_HIX5HD2 GPIO_PL061 SPI_PL022 RTC_DRV_PCF8563 ARM_SP805_WATCHDOG \
                    DEBUG_FS \
-                   SND SND_USB SND_SOC SND_SOC_ES8316 \
-                   SND_SOC_HISTB_AIAO_I2S SND_SOC_HISTB_AIAO_CARD \
-                   SND_SIMPLE_CARD \
+                   SND SND_USB \
                    PSI BPF_SYSCALL CGROUP_BPF \
                    NLS NLS_UTF8 NLS_CODEPAGE_936; do
             if grep -qE "^CONFIG_${s}=[ym]$" .config; then
@@ -922,7 +922,7 @@ jobs:
           echo "=== 已移除符号报告（补丁库 rc3 起不再提供，仅报告不判失败）==="
           # HISI_FESTA_PHY：旧补丁库由 pending-7.4/210-01 提供该 PHY 驱动，
           #   rc3 版重构清单后，整库 126 个补丁里已无一提及 Festa PHY。
-          #   因此它在 7.4-rc4 内核树里不存在，叠加层写它必然被 olddefconfig 丢弃。
+          #   因此它在 7.4-rc3 内核树里不存在，叠加层写它必然被 olddefconfig 丢弃。
           #   本板网口的 PHY 只能另想办法（hisilicon,hisi-femac-v2 自带或固定链路），
           #   留待网口阶段处理；这里只报告，不判失败。
           for s in HISI_FESTA_PHY; do
@@ -968,7 +968,7 @@ jobs:
           CMDLINE_ARGS="${CMDLINE_VAL#CONFIG_CMDLINE=}"
           CMDLINE_ARGS="${CMDLINE_ARGS%\"}"; CMDLINE_ARGS="${CMDLINE_ARGS#\"}"
           echo "OK   CMDLINE_FORCE=y，内置命令行 $(printf '%s' "$CMDLINE_ARGS" | wc -c) 字节"
-          echo "     （不加 mem= 限制：真机内存 2GiB，见设备树 memory 节点）"
+          echo "     （不加 mem= 限制：真机内存 1GiB，见设备树 memory 节点）"
           for k in earlycon console clk_ignore_unused root rootfstype rootwait panic blkdevparts; do
             # ★ 末尾的 `|| true` 不能省。clk_ignore_unused / rootwait 是「无值标志」，
             #   上面的 grep 对它们必然零匹配、返回 1；本步骤开着 set -euo pipefail，
@@ -988,9 +988,10 @@ jobs:
           # 一致性告警：设备树 /chosen/bootargs 与内核内置命令行应当**逐字一致**。
           # 两处都写是有意的：引导器把 fdt 交给内核时走设备树那份；CMDLINE_FORCE
           # 生效时走内核那份。只改一处，另一条路就会带上旧参数。
-          # 同样兜底：一个 *.dts 都没匹配到（或只有 .orig 备份）时 grep 返回 1，
-          # pipefail 会把这条赋值判失败，后面那句「不一致告警」永远打不出来。
-          DTS_FILE="$(ls ../dts/*.dts 2>/dev/null | grep -v '\.orig\.' | head -1 || true)"
+          # ★ 直接取本次构建真正用的那份（$BOARD_DTS）：dts/ 下现在两份 dts 并存
+          #   （mediabox-q7 = 本机 1GiB 构建用，chaoge-z71a = 2GiB 开发板参照），
+          #   旧的 ls ../dts/*.dts 写法按名字排序会先拿到 chaoge-z71a，比对错对象。
+          DTS_FILE="../$BOARD_DTS"
           if [ -n "$DTS_FILE" ]; then
             DTS_BA="$(grep -oE 'bootargs = "[^"]*"' "$DTS_FILE" | head -1 | sed 's/^bootargs = "//; s/"$//' || true)"
             if [ -z "$DTS_BA" ]; then
@@ -1146,11 +1147,12 @@ jobs:
           # 不会触发 set -e，但保持与其它取值处一致的写法）。
           echo "节点数（按 dts 源统计）：$(grep -cE '^[[:space:]]*[A-Za-z_][A-Za-z0-9_@,.-]*[[:space:]]*\{' "$BOARD_DTS" || true)"
           # 内存节点：与真机物理内存比对。
-          # 判据：真机导出的设备树 hwinfo/hw1.txt 里 memory@0 为
-          #   reg = <0x00 0x00 0x00 0x80000000>，即 2GiB；真机 /proc/meminfo 亦为
-          #   MemTotal 2018984 kB ≈ 2GiB，与本机 2+32G 档位一致。
+          # 判据（本机 = 数码视讯 MediaBox Q7，1GiB）：设备树 memory@0 为
+          #   reg = <0x00 0x00 0x00 0x40000000>，即 1GiB；/proc/meminfo 亦为
+          #   MemTotal ≈ 986 MiB（free -m total 986）。板上只有一颗长鑫 CXDB3ABAM
+          #   （CXDB3ABAM-MK = LPDDR4X 8Gbit = 1GiB），无第二颗。
           # ★ U-Boot 打印的 "DRAM: 1 GiB / DDR Size: 1 GiB (Boot: 1 GiB)" 是它自己
-          #   启动时的可映射窗口，**不是整机物理内存**；拿它当上限会误杀 2GiB 配置。
+          #   启动时的可映射窗口，**不是整机物理内存**；本机物理就是 1GiB。
           # 声明过大的后果确实隐蔽：内核在 free_area_init 阶段遍历这些不存在的
           # 物理页时 console 尚未建立，表现为串口全静、无报错 —— 所以要打印出来
           # 让人可见，但不做硬拦（只告警），避免重演误杀。
@@ -1161,11 +1163,11 @@ jobs:
             echo "::warning::设备树里没找到 (0x00 0x00 0x00 0x…) 形式的 memory reg，请人工确认内存节点"
           else
             MEMSZ=$(( 0x${MEM_REG##*0x} ))
-            echo "memory 节点     ：$MEM_REG（$((MEMSZ / 1024 / 1024)) MiB，真机 MemTotal 约 2GiB）"
-            # 只比对、只告警，不中止：判据是 hw1.txt 的 memory@0 与 hw2.txt 的
+            echo "memory 节点     ：$MEM_REG（$((MEMSZ / 1024 / 1024)) MiB，真机 MemTotal 约 1GiB）"
+            # 只比对、只告警，不中止：判据是设备树 memory@0 与 /proc/meminfo 的
             # MemTotal，不是 U-Boot 那句 DRAM 数值（原因见上）。
-            if [ "$MEMSZ" -ne 2147483648 ]; then
-              echo "::warning::内存节点声明 $((MEMSZ/1024/1024)) MiB，与真机实测 2GiB 不一致，请人工复核"
+            if [ "$MEMSZ" -ne 1073741824 ]; then
+              echo "::warning::内存节点声明 $((MEMSZ/1024/1024)) MiB，与真机实测 1GiB 不一致，请人工复核"
             fi
           fi
 
@@ -1198,7 +1200,7 @@ jobs:
           # 编出来约 3800 字节，只占窗口 23%，余量充足。故这里可以直接判死。
           if [ "$DTBSIZE" -gt 16384 ]; then
             echo "::error::设备树 $DTBSIZE 字节 > 16KiB 读取窗口 —— 刷上去会被截断，内核起不来。"
-            echo "::error::处理：精简 dts/gk6323v100c-chaoge-z71a.dts 的节点（先删无消费者的 gpio、未用的 uart2/3、i2c0/1、spi0），"
+            echo "::error::处理：精简 dts/gk6323v100c-mediabox-q7.dts 的节点（先删无消费者的 gpio、未用的 uart2/3、i2c0/1、spi0），"
             echo "::error::或确认没有给 dtc 加回 -@（-@ 会白白生成 __symbols__ 节点，多占约 900 字节）。"
             exit 1
           fi
@@ -1236,7 +1238,8 @@ jobs:
           echo "=== 裁剪层效果核对（关键项应为 n / m）==="
           for s in DRM MEDIA_SUPPORT ATA MD BLK_DEV_DM IPV6 NETFILTER BT WLAN \
                    VIRTUALIZATION KVM XEN FTRACE KPROBES BPF_SYSCALL \
-                   KALLSYMS RC_CORE HID CPU_FREQ CPU_IDLE ARM_CMN CRYPTO_ZSTD SCSI_UFSHCD; do
+                   RC_CORE HID CPU_FREQ CPU_IDLE ARM_CMN CRYPTO_ZSTD SCSI_UFSHCD \
+                   SND_SOC KALLSYMS ELF_CORE; do
             V="$(grep -E "^CONFIG_${s}=|^# CONFIG_${s} is not set" .config 2>/dev/null | head -1 || true)"
             printf '    %-18s %s\n' "$s" "${V:-（不在 .config 中）}"
           done
@@ -1345,7 +1348,7 @@ jobs:
           cat > RELEASE_NOTES.md <<'EOF'
           # GK6323V100C 主线内核 @KREL@
 
-          面向国科微 GK6323V100C（ChaoGe Z71A）的自编译主线内核。
+          面向国科微 GK6323V100C（数码视讯 MediaBox Q7，1GiB）的自编译主线内核。
 
           ## 说明
 

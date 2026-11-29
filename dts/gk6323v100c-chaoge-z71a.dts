@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0+
 /*
- * 国科微 GK6323V100C（整机型号 ChaoGe Z71A）板级设备树
- *   —— 1GiB 内存 + eMMC 速率 + USB2 PHY + SP805 看门狗 修正版
+ * 国科微 GK6323V100C —— 朝歌 Z71A（EC-MA01，2GiB + 32GB）开发板参照版设备树
+ *   —— 2GiB 内存，仅留档，不参与构建
+ *
+ * 本文件对应内核原作者使用的开发板。本机是数码视讯 MediaBox Q7（1GiB + 8GB），
+ * 构建与刷机一律用 gk6323v100c-mediabox-q7.dts（产物 gk6323v100c-mediabox-q7.dtb）。
+ * 两份内容一致，只在 memory@0 容量与 vdp 保留区上有差别：
+ *   · 开发板 2GiB：memory reg = 0x80000000，并保留 vdp@7f000000（U-Boot 开机 logo 帧缓冲）；
+ *   · 本机  1GiB：memory reg = 0x40000000，删除 vdp@7f000000（落在 1GiB 之外）。
+ * ★ 把 2GiB 这份刷到 1GiB 机器上：内核按 2GiB 建线性映射，用量一越过 1GiB 就访问
+ *   不存在的物理地址 → 整机瞬间复位（已实测）。切勿混刷。
  *
  * 基线是「CRG 门控/复位版」，相对它共四处改动：
  *
@@ -60,15 +68,10 @@
 	};
 
 	/*
-	 * 内存：1GiB —— 本机的真实容量。
+	 * 内存：2GiB —— 开发板（朝歌 Z71A）的真实容量。
 	 *
-	 * 依据：板上内存颗粒只有一颗，丝印 CXDB3ABAM（长鑫 CXMT，
-	 *   CXDB3ABAM-MK 为 LPDDR4X 8Gbit = 1GiB 单颗），无第二颗。
-	 *   U-Boot 的 Reg Name 里那个 "2GB" 只是国科 DDR 训练模板的配置名，
-	 *   真机启动时 U-Boot 自己报的就是 "DRAM: 1 GiB / DDR Size: 1 GiB"。
-	 *
-	 * 写 2GiB 会让内核按 2GiB 建线性映射，越过 1GiB 即访问不存在的物理
-	 *   地址 → 整机瞬间复位（memtester 1536 / dd 写 2GiB / 扫曲库实测全挂）。
+	 * 本文件是开发板参照版，不参与构建。本机（MediaBox Q7）只有 1GiB，
+	 *   那份的 memory reg 必须写 0x40000000，见 gk6323v100c-mediabox-q7.dts。
 	 */
 	memory@0 {
 		device_type = "memory";
@@ -76,8 +79,8 @@
 	};
 
 	/*
-	 * BL31(ATF) 与 OPTEE 占用区，必须告知内核，否则会被当作可用内存。
-	 * 两者地址都在 1GiB 以内，1GiB 版照旧保留。
+	 * BL31(ATF)、OPTEE 占用区，以及 U-Boot 放开机 logo 帧缓冲的 vdp 区，
+	 * 都必须告知内核，否则会被当作可用内存。
 	 */
 	reserved-memory {
 		#address-cells = <2>;
@@ -95,12 +98,15 @@
 		};
 
 		/*
-		 * 原 vdp@7f000000（0x7f000000 = 2032MB，16MB）已删除：
-		 * 该地址落在 1GiB 之外，1GiB 版本机没有这块内存，继续声明
-		 * 只会让内核在保留一块不存在的区域时报错。
-		 * 若日后发现开机 logo 花屏，再按 U-Boot 实际放置 framebuffer
-		 * 的地址（1GiB 以内）补一个对应保留区即可。
+		 * vdp@7f000000（0x7f000000 = 2032MB，16MB）：开发板 2GiB 内存顶端的
+		 * 区域，U-Boot 把开机 logo 的帧缓冲放在 0x7f511000，内核若把这块当
+		 * 普通内存分配会立刻盖掉画面（花屏），故保留。
+		 * 本机 1GiB 版没有这块内存（落在 1GiB 之外），已删除该节点。
 		 */
+		vdp@7f000000 {
+			reg = <0x00 0x7f000000 0x00 0x01000000>;
+			no-map;
+		};
 	};
 
 	/*
