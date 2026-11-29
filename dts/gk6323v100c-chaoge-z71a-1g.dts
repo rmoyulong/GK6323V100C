@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0+
 /*
- * 国科微 GK6323V100C（整机型号 ChaoGe Z71A）板级设备树 —— 1GiB 内存修正版
+ * 国科微 GK6323V100C（整机型号 ChaoGe Z71A）板级设备树
+ *   —— 1GiB 内存 + eMMC 速率 + USB2 PHY 修正版
  *
- * 本版基于「CRG 门控/复位版」原文件，只动内存相关两处，其余一行未改：
+ * 基线是「CRG 门控/复位版」，相对它共四处改动：
  *
- *   1) memory@0 的容量由 2GiB 改为 1GiB（reg 由 0x80000000 改为 0x40000000）；
- *   2) 删除 vdp@7f000000 保留区（地址在 1GiB 之外，本机不存在这块内存）。
+ *   1) memory@0 容量 2GiB → 1GiB（reg 由 0x80000000 改为 0x40000000）；
+ *   2) 删除 vdp@7f000000 保留区（地址在 1GiB 之外，本机不存在这块内存）；
+ *   3) eMMC 增加 cap-mmc-highspeed、去掉写错的 mmc-ddr-1_8v，
+ *      卡时钟由 25MHz 提到 50MHz（写速 10.6MB/s → 约 2 倍）；
+ *   4) 新增 usb2_phy1 节点，OHCI/EHCI 补上 phys 引用，
+ *      修 USB 声卡枚举超时（device descriptor read/64, error -62）。
+ *
+ * 3) 4) 的依据与验证方法见对应节点的注释。
  *
  * 为什么是本机真实容量 1GiB：
  *   板上内存颗粒只有一颗，丝印 CXDB3ABAM（长鑫 CXMT，CXDB3ABAM-MK 为
@@ -257,7 +264,23 @@
 			card-detect-delay = <200>;
 			bus-width = <8>;
 			non-removable;
-			mmc-ddr-1_8v;
+			/*
+			 * 速率：原来的 mmc-ddr-1_8v 对本机是错的。U-Boot 自报这颗
+			 * eMMC 的 I/O 电压是 3.3V（"Mode: DDR50 / Voltage: 3.3V /
+			 * Speed: 52000000Hz"，启动时在 eMMC 区可看到），1.8V DDR
+			 * 根本切不过去；而这里又没声明高速模式，内核于是只剩默认
+			 * 25MHz 一档：
+			 *   mmc_host mmc0: Bus speed = 50000000Hz (req 25000000Hz ...)
+			 * 25MHz×8bit 单沿 = 12.5MB/s 总线，实测写速 10.6MB/s 正相符。
+			 *
+			 * 声明 cap-mmc-highspeed 后卡时钟提到 50MHz（总线 25MB/s，约 2 倍）。
+			 * 3.3V 下还能再上一档 DDR50（= U-Boot 已跑到的档位，总线
+			 * 104MB/s），但那要主线 hisilicon dw_mmc 驱动
+			 * （compatible hisilicon,hi3798mv200-dw-mshc，
+			 *   CONFIG_MMC_DW_HI3798MV200=y）才会去写 DDR 寄存器，
+			 * 不在本文件范围内，见仓库说明第二步。
+			 */
+			cap-mmc-highspeed;
 			disable-wp;
 		};
 
@@ -329,21 +352,61 @@
 		};
 
 		/*
+		 * INNO USB2 PHY：一个实例覆盖两个主机端口，基址 f9865000、窗口 0x800。
+		 *
+		 * 这个节点是 USB 修复的关键。此前设备树里根本没有 PHY 节点，OHCI/EHCI
+		 * 也就没有 phys 可引用：两个主机控制器照样注册，但端口背后的 UTMI PHY
+		 * 无人认领，一插设备就
+		 *   usb 2-2: device descriptor read/64, error -62
+		 * （更早还没有 CRG 驱动时更彻底：EHCI 报 -110、OHCI 报 -75 —— 正是
+		 *  「主机控制器没接 PHY」的典型症状。）
+		 *
+		 * 写法逐条对齐主线 hi3798mv200.dtsi（补丁库 915-02）：端口子节点只带
+		 * 各自的复位，不给 reg 窗口 —— 该 PHY 变体起一个端口不需要内核再做
+		 * 寄存器编程。clocks 用 24M 固定时钟占位：真正的 PHY1 参考时钟门
+		 * （CRG 0xbc bit0）已由 CRG 驱动在 probe 时写开，这里只为满足驱动
+		 * 的 devm_clk_get()。
+		 */
+		usb2_phy1: usb-phy@f9865000 {
+			compatible = "hisilicon,hi3798mv200-usb2-phy";
+			reg = <0xf9865000 0x800>;
+			clocks = <&clk_24m>;
+			resets = <&cru 0xbc 4>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			usb2_phy1_port0: phy@0 {
+				reg = <0>;
+				resets = <&cru 0xbc 8>;
+				#phy-cells = <0>;
+			};
+
+			usb2_phy1_port1: phy@1 {
+				reg = <1>;
+				resets = <&cru 0xbc 9>;
+				#phy-cells = <0>;
+			};
+		};
+
+		/*
 		 * USB2.0：真机只有 EHCI/OHCI，无 xhci。
-		 * 这两项不写 clocks / resets：接线统一由 CRG 驱动在 probe 时
-		 * 直接开门控、放复位（0xb8 / 0xbc），少一处引用就少一处
-		 * 可能导致 probe 延后的依赖。
+		 * 两项都不写 clocks：接线统一由 CRG 驱动在 probe 时直接开门控
+		 * （0xb8），少一处引用就少一处可能导致 probe 延后的依赖。
+		 * 但 phys 必须写，且两个 host 控制器都要把两个端口都挂上 ——
+		 * 与主线 hi3798mv200.dtsi 完全一致（同一个 PHY 实例的两个端口）。
 		 */
 		ohci: usb@f9880000 {
 			compatible = "generic-ohci";
 			reg = <0xf9880000 0x10000>;
 			interrupts = <0 67 4>;
+			phys = <&usb2_phy1_port0>, <&usb2_phy1_port1>;
 		};
 
 		ehci: usb@f9890000 {
 			compatible = "generic-ehci";
 			reg = <0xf9890000 0x10000>;
 			interrupts = <0 66 4>;
+			phys = <&usb2_phy1_port0>, <&usb2_phy1_port1>;
 		};
 
 		/* SP805 看门狗：也是 panic 后重启的复位通道 */
