@@ -1348,7 +1348,7 @@ jobs:
           cat > RELEASE_NOTES.md <<'EOF'
           # GK6323V100C 主线内核 @KREL@
 
-          面向国科微 GK6323V100C（数码视讯 MediaBox Q7，1GiB）的自编译主线内核。
+          面向国科微 GK6323V100C 朝歌 Z71A / EC-MA01，规格 **2 GiB + 32 GB**）的自编译主线内核。
 
           ## 说明
 
