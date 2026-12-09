@@ -2,6 +2,11 @@
 
 按"构建阶段"和"刷写与启动阶段"两段列。每条都给出**现象—原因—处理**。
 
+> 本文多数条目写于**原厂 18 分区**时期（内核在 `boot`=p15、设备树在 `dtbo`=p10）。
+> 2026-12 已改为**大分区（作者/官方 5 分区）**：内核在 p4（16 MiB bundle、设备树内嵌），
+> 已经**没有 `boot` / `dtbo` 这两项**。涉及分区与刷写的现象，请对照 `flash/README.md`、
+> `docs/partition-layout.md`、`docs/build-and-flash.md`；救砖见「三、关于救砖」。
+
 ---
 
 ## 一、构建阶段（GitHub Actions）
@@ -466,7 +471,11 @@ INFO:    SPSR = 0x3c5
 ## 三、关于救砖
 
 - 手上有完整救砖包（分区表 XML + 各分区 img）时，走 HiTool 网口烧写：
-  芯片选 `Hi3798MV310`，**只勾 `boot.img` 与 `dtbo.img`**，别碰
-  `fastboot` / `bootargs` / `atf` / `trustedcore`。
+  芯片档选 **mv200（GK6323）**，按 `flash/分区表_大分区.xml` 刷
+  `fastboot` / `bootargs` / `hwconfig` / `kernel` / `rootfs` 五项。
+- **大分区布局下没有 `boot`(p15) 与 `dtbo`(p10) 这两项**，别再按原厂 18 分区那套勾选；
+  设备树已内嵌进 `kernel.img`，随 p4 一起刷。
+- `fastboot.img` 用 Q7 原厂那份，`hwconfig.img` 用 `cm311-5s-idgen.exe` 生成，
+  `kernel.img` 用本仓库产物（16 MiB bundle，本机为 1 GiB 版）。
 - 刷完断电等 20～30 秒再上电。
 - 每次只改一处再刷，日志才有对照价值。

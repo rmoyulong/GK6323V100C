@@ -92,12 +92,9 @@ mmcblk0: 1M(fastboot),1M(bootargs),1M(hwconfig),16M(kernel),-(rootfs)
 ```
 GK6323V100C
 ├── apply_histb_patches.sh              # 根目录，打补丁入口（CI 调用）
-├── backup/                             # 救砖通道
-│   ├── 分区表_Debian.xml
-│   ├── backup.yml
-│   ├── bootargs.bin / bootargs.img
-│   ├── dtbo.img                        # 原厂 2MiB 刷机包格式
-│   └── uimage.img                      # 原厂 boot.img
+├── backup/                             # 救砖通道（5 分区口径）
+│   ├── README.md                       # 救砖件清单与口径说明
+│   └── 整机包_大分区.zip                # 作者/官方 5 分区整机包（分区表 XML + 四项镜像）
 ├── docs/
 │   ├── build-and-flash.md
 │   ├── partition-layout.md
@@ -105,8 +102,13 @@ GK6323V100C
 ├── dts/
 │   ├── check-dts.py                    # 设备树静态校验
 │   ├── gk6323v100c-mediabox-q7.dts     # ★ 本机构建用（1 GiB），产物 gk6323v100c-mediabox-q7.dtb
-│   └── gk6323v100c-chaoge-z71a.dts     # 2 GiB 开发板参照版，仅留档，不参与构建
-├── .github/workflows/gk6323.yml        # 主构建工作流
+│   ├── gk6323v100c-chaoge-z71a.dts      # 2 GiB 朝歌 Z71A（2G 工作流构建）
+│   └── gk6323v100c-chaoge-z71a-auto-mac.dts   # 同上，MAC 构建时注入
+├── flash/                              # 大分区落地件
+│   ├── 分区表_大分区.xml                # fastboot/bootargs/hwconfig/kernel/rootfs 五项，rootfs 占满余下
+│   └── README.md                       # 分区表 / p4 kernel.img 内部布局 / 刷写顺序
+├── .github/workflows/gk6323.yml        # 主构建工作流（1 GiB 本机）
+├── .github/workflows/gk6323-2G.yml     # 2 GiB 版工作流（朝歌 Z71A）
 ├── .github/workflows/create_trixie_rootfs.yaml   # rootfs 生成
 ├── kernel.config                       # 功能配置层（只写启用项）
 ├── slim.config                         # 裁剪配置层（只写关闭项）
@@ -243,6 +245,8 @@ GK6323V100C
 
 ### 5.10 boot.img 体积与门限
 
+> 本节记录的是 18 分区时代（`boot` 分区 p15、U-Boot 直读 uImage）的问题；2026-12 改大分区后这套门限已作废，现行口径见 §9.3。
+
 - **现象**：Image 超限时 U-Boot 打印 `Image too large: increase CONFIG_SYS_BOOTM_LEN` 并红灯循环重启。
 - **边界（实测）**：
   - 下界：作者原厂 `boot.img` 14,028,808 字节（`ih_size` 14,028,744）能正常启动 → **上限 ≥ 13.38 MiB**。
@@ -279,7 +283,7 @@ GK6323V100C
 
 1. **只换内核**：把 Release 里的 `kernel.img` 与 `modules.tar.gz` 传到机器，按 `docs/build-and-flash.md` 情形 A 操作 —— **先模块后内核**，写 p4。
 2. **不改 `bootcmd`、不 `saveenv`**：刷完直接 `reset` 即自动进系统。
-3. **保留 `backup/` 救砖资源**：出问题整块回刷即可。
+3. **`backup/` 是 5 分区口径的救砖通道**：作者/官方 5 分区整机包（含分区表 XML），出问题按 `flash/分区表_大分区.xml` 整机刷回即可（不再有 18 分区的 `boot.img`(p15)、`dtbo.img`(p10)）。
 4. **U 盘救援**：见同目录 `GK6323V100C_U盘救援系统引导与刷机.md`。
 5. **一次只改一个变量**：内存 fix 与看门狗 fix 分两次做，便于定位。
 
@@ -331,9 +335,10 @@ systemctl status squeezeboxserver
 - 需要 I2C2 的**引脚复用/IOCON 配置**，或确认这版 1GB 板究竟有没有贴 ES8316 与 PCF8563。
 - 板载 codec 不是必需品：USB 声卡这条线已通，音乐服务不受影响。
 
-### 9.3 boot.img 体积门限（未彻底收口）
+### 9.3 内核镜像体积门限（已由大分区方案收口）
 
-- 彻底解决二选一：继续裁内核，或把 `BOOT_IMAGE_MAX_MB` 定为 14（已改）并把注释文案一并对齐。
+- 大分区下 p4 整分区固定 16 MiB，`kernel.img` 走 `-C gzip` 自解压，**不再受 U-Boot `CONFIG_SYS_BOOTM_LEN` 直读门限约束**，旧的 `BOOT_IMAGE_MAX_MB` 口径作废。
+- 16 MiB 是分区表的硬上限，由 `make-bundle-kernel.py` 的长度/容量自检保证；仍需真机刷一次 p4 确认。
 
 ### 9.4 ★ 待核对：必须项清单与裁剪层互相冲突
 

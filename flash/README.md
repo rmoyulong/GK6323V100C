@@ -86,4 +86,4 @@ p1/p2/p3 保持原样，U-Boot 侧 bootcmd 无需改动。
 sudo dd if=kernel.bak of=/dev/mmcblk0p4 bs=1M conv=fsync && sync && sudo reboot
 ```
 
-整机切换前请先备份当前分区表与 rootfs。
+整机切换前请先把当前分区表与 rootfs 备份好；5 分区口径的救砖件见 `../backup/README.md`。
