@@ -55,26 +55,27 @@
 | 控制台 | `ttyAMA0`（PL011 @ `0xf8b00000`） | `console=ttyAMA0` |
 | CRU/CRG | `clock@f8a22000`（0x400） | 三重依据见 §5 与 dts 注释 |
 
-### 2.1 分区表（`blkdevparts`，来自 bootargs）
+### 2.1 分区表（`blkdevparts`，来自内核命令行）
+
+2026-12 起本机由原厂 18 分区改为「大分区（作者/官方 5 分区）」，rootfs 占满余下空间：
 
 ```
-mmcblk0: 1M(fastboot),512K(bootargs),512K(bootargsbak),20M(recovery),2M(deviceinfo),
-         8M(securestore),2M(atf),8M(baseparam),8M(pqparam),2M(dtbo),10M(logo),
-         10M(logobak),20M(fastplay),20M(recoverybak),60M(boot),20M(misc),
-         20M(trustedcore),-(rootfs)
+mmcblk0: 1M(fastboot),1M(bootargs),1M(hwconfig),16M(kernel),-(rootfs)
 ```
 
 | 关键分区 | 设备节点 | 起始 / 长度 | 用途 |
 | --- | --- | --- | --- |
-| boot | `/dev/mmcblk0p15` | 112M / 60M | `boot.img`（Image+dtb 拼接） |
-| dtbo | `/dev/mmcblk0p10` | 50M / 2M | `dtbo.img`（原厂 2MiB 格式） |
-| rootfs | `/dev/mmcblk0p18` | `root=/dev/mmcblk0p18` | Debian Trixie 根 |
+| kernel | `/dev/mmcblk0p4` | 3M / 16M | `kernel.img`（骨架+dtb+Image，gzip 自解压 uImage） |
+| rootfs | `/dev/mmcblk0p5` | 19M / `-`（占满 ≈ 7.26 GiB） | `root=/dev/mmcblk0p5`，Debian Trixie 根 |
+
+相对作者原始 5 分区表，**唯一改动是 rootfs 的 Length 由 `1024M` 改为 `-`**。
+命令行由 `kernel.config` 的 `CONFIG_CMDLINE`（`CONFIG_CMDLINE_FORCE=y`）下发。
 
 ### 2.2 启动链路（真机实测，勿搞错）
 
-- `bootcmd` = `bootm 0x04000000`，**没有第三个 fdt 参数**：把 dtbo 分区读到 `0x03FFC000` 后只把 ATAGS 地址放进 x0。
-- dtbo 读取窗口 `mmc read 0 0x03FFC000 0x19000 0x20` = 32 块 = **16 KiB** → **dtb 必须 ≤ 16 KiB**，超了尾部被内核覆盖、开机红灯循环。
-- 因此工作流给 `arch/arm64/kernel/head.S` 的 `primary_entry` 插了一段 **dtb 兜底补丁**（哨兵注释 `GK6323_DTB_FALLBACK`）：读 `[x0]` 比对 fdt 魔数 `0xd00dfeed`，不是就改用 `0x03FFC000`；只用 x20/x21 两个 scratch。
+- U-Boot 把 p4 整分区（16 MiB）读到 `0x04000000`：`mmc read 0 0x04000000 0x1800 0x8000`，再 `bootm 0x04000000` 执行其中的 bundle uImage。
+- p4 是 `-A arm -O u-boot -T standalone -C gzip` 的 legacy uImage，载入/入口 `0x12000000`；引导码把 DTB 搬到 `0x00020000`、arm64 Image 搬到 `0x02000000`，再进 BL31。
+- 设备树已内嵌进 `kernel.img`，**不再单独刷 dtbo**，也没有 16 KiB dtbo 读取窗口约束 —— 因此不再需要 `head.S` 的 dtb 兜底补丁，工作流里那一步已显式跳过。
 
 ---
 
@@ -120,18 +121,17 @@ GK6323V100C
 | ARCH / CROSS_COMPILE | `arm64` / `aarch64-linux-gnu-` |
 | 内核仓库 | `https://github.com/torvalds/linux.git` |
 | 兜底 KERNEL_VERSION / BASE_SHA | `7.4-rc3` / `19d1b4de6d37bccecc3ad9144d279f1baa405eb1` |
-| uImage 加载/入口地址 | `0x02000000` |
+| uImage 加载/入口地址 | `0x12000000`（p4 bundle） |
 | BOARD_DTS / TARGET_DTB | `dts/gk6323v100c-mediabox-q7.dts` / `gk6323v100c-mediabox-q7.dtb` |
-| boot 分区 | `/dev/mmcblk0p15`（112M，长 60M） |
-| dtbo 分区 | `/dev/mmcblk0p10`（50M，长 2M） |
-| **镜像体积门限** | `BOOT_IMAGE_MAX_MB: "14"`（当前值，详见 §5.10） |
+| kernel 分区 | `/dev/mmcblk0p4`（3M，长 16M） |
+| **镜像体积** | p4 整分区固定 16 MiB，`KERNEL_PART_LIMIT_MB: "16"` |
 
-### 3.4 产物七项
+### 3.4 产物
 
-`boot.img`、`Image`、`gk6323v100c-mediabox-q7.dtb`、`dtbo.img`、`modules.tar.gz`、`config-<KREL>`、`sha256sums.txt`
+`kernel.img`、`Image`、`gk6323v100c-mediabox-q7.dtb`、`modules.tar.gz`、`config-<KREL>`、`System.map`、`sha256sums.txt`
 
-- `boot.img` = `Image + dtb` 拼接后 `mkimage -A arm64 -C none -a 0x02000000 -e 0x02000000`
-- `dtbo.img` = dtb 置于开头 + `0x00` 补齐到正好 **2 MiB**（`truncate -s 2097152` 后 `dd conv=notrunc`），与原厂同格式，TTL 可整块刷 p10
+- `kernel.img` = 16 MiB bundle（**引导码 + 设备树 + arm64 Image**），由 `scripts/make-bundle-kernel.py` + `scripts/bundle-skeleton.bin` 组装，`-A arm -O u-boot -T standalone -C gzip`，载入 `0x12000000`，正好写满 p4（16 MiB）
+- 不再有 `boot.img` / `dtbo.img`；设备树已内嵌，单独发的那份 `.dtb` 仅供核对
 
 ---
 
@@ -256,7 +256,7 @@ GK6323V100C
 
 ## 6. 当前设备状态基线（可复现）
 
-刷入 2026-11-30 版 `boot.img` + `dtbo.img` 后，设备应达到以下状态：
+刷入 2026-12 版 `kernel.img`（写 p4）后，设备应达到以下状态：
 
 | 检查项 | 期望值 |
 | --- | --- |
@@ -277,9 +277,9 @@ GK6323V100C
 
 ## 7. 刷机与救砖
 
-1. **替换文件**：把 `gk6323v100c-mediabox-q7.dts` 放回仓库 `dts/`，随 `boot.img` 重编重刷（dtb 照旧写 p10）。
+1. **只换内核**：把 Release 里的 `kernel.img` 与 `modules.tar.gz` 传到机器，按 `docs/build-and-flash.md` 情形 A 操作 —— **先模块后内核**，写 p4。
 2. **不改 `bootcmd`、不 `saveenv`**：刷完直接 `reset` 即自动进系统。
-3. **保留 `backup/`**：`uimage.img`（原厂 boot.img）、`dtbo.img`（原厂 dtbo）、`bootargs.img` —— 出问题整块回刷即可。
+3. **保留 `backup/` 救砖资源**：出问题整块回刷即可。
 4. **U 盘救援**：见同目录 `GK6323V100C_U盘救援系统引导与刷机.md`。
 5. **一次只改一个变量**：内存 fix 与看门狗 fix 分两次做，便于定位。
 
@@ -407,3 +407,4 @@ systemctl status squeezeboxserver
 > 构建与刷机**只认 `922b6afbe5a3`（499 行，`gk6323v100c-mediabox-q7.dts`）这一份**；其余为参照/历史分叉，勿混用。
 >
 > 两份现役 dts 的差别只有 `memory@0`（`0x40000000` / `0x80000000`）与 vdp 保留区；文件名里的 `chaoge-z71a` 沿用内核原作者的开发板命名。
+与 vdp 保留区；文件名里的 `chaoge-z71a` 沿用内核原作者的开发板命名。

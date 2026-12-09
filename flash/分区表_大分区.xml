@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="GB2312" ?>
+<Partition_Info>
+<Part Sel="1" PartitionName="fastboot" FlashType="emmc" FileSystem="none" Start="0" Length="1M" SelectFile="fastboot.img"/>
+<Part Sel="1" PartitionName="bootargs" FlashType="emmc" FileSystem="none" Start="1M" Length="1M" SelectFile="bootargs.img"/>
+<Part Sel="1" PartitionName="hwconfig" FlashType="emmc" FileSystem="none" Start="2M" Length="1M" SelectFile="hwconfig.img"/>
+<Part Sel="1" PartitionName="kernel" FlashType="emmc" FileSystem="none" Start="3M" Length="16M" SelectFile="kernel.img"/>
+<Part Sel="1" PartitionName="rootfs" FlashType="emmc" FileSystem="none" Start="19M" Length="-" SelectFile="rootfs.img"/>
+</Partition_Info>

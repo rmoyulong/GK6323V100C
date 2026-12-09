@@ -3,17 +3,19 @@ name: GK6323V100C 主线内核自动构建
 # ============================================================
 # 本文件与 hi3798mv100 仓库的 hisi.yml 逐段同构：
 #   拉源码 → 打 histb 补丁 → 部署配置并逐项自检 → 编译
-#   → 编译自带设备树、追加到内核镜像、包 uImage
+#   → 编译自带设备树、组装 p4 bundle kernel.img
 #   → 收模块 → 上传产物 → 发布 Release
 #
 # 与 hisi.yml 的差别只有 5 处，其余照搬：
 #   1) ARCH=arm64，交叉工具链 aarch64-linux-gnu-
-#   2) 内核是 arch/arm64/boot/Image，uImage 用 -A arm64 打包
-#   3) 设备树用它自己那份（dts/gk6323v100c-mediabox-q7.dts，逐项取自
-#      真机），追加到内核镜像末尾，追加处校验魔数 d00dfeed；同时把
-#      该 dtb 单独放进 Release，必须写入 dtbo 分区（/dev/mmcblk0p10）
+#   2) 产出「大分区（作者/官方 5 分区）」布局的 p4 bundle kernel.img：
+#      整分区 16 MiB 是一枚 -A arm -O u-boot -T standalone -C gzip 的
+#      legacy uImage，载入 0x12000000；解压后为 引导码 + 真设备树 + arm64 Image。
+#      由 scripts/make-bundle-kernel.py + scripts/bundle-skeleton.bin 组装。
+#   3) 设备树用它自己那份（dts/gk6323v100c-mediabox-q7.dts，逐项取自真机），
+#      直接内嵌进 kernel.img，随 p4 一起刷；不再单独刷 dtbo 分区。
 #   4) 单板配置多一项 CONFIG_SND_USB_AUDIO=m —— 本仓库存在的理由
-#   5) 刷写分区：boot = /dev/mmcblk0p15（60M，起始 112M）
+#   5) 刷写分区：kernel = /dev/mmcblk0p4（16M，起始 3M），rootfs = p5
 #
 # 基线（与 mv100 仓库逐字一致）：
 #   KERNEL_VERSION = 7.4-rc3
@@ -73,9 +75,9 @@ jobs:
       # 兜底值；会被补丁库 baseline 文件里的实际值覆盖（见「拉取补丁仓库并读取基线」）
       PATCHES_BASE_SHA: fe6ff8d5d675c01793b9f051d16055dd4aa75244
       PATCHES_KERNEL_VERSION: 7.4-rc5
-      # uImage 头内地址，与实机 boot.img 实测一致
-      UIMAGE_LOADADDR: "0x02000000"
-      UIMAGE_ENTRYADDR: "0x02000000"
+      # bundle kernel.img 的 uImage 头内地址（作者原包实测固定为 0x12000000）
+      UIMAGE_LOADADDR: "0x12000000"
+      UIMAGE_ENTRYADDR: "0x12000000"
       # 本仓库自带的板级设备树（逐项取自真机，不再用补丁库的 mv200h 板级）
       # ★ 两份 dts 各归其主：mediabox-q7 = 本机（数码视讯 MediaBox Q7，1GiB）构建用；
       #   chaoge-z71a = 内核原作者那台 2GiB 开发板（朝歌 Z71A）参照版，仅留档、不参与构建。
@@ -83,24 +85,13 @@ jobs:
       TARGET_DTB: gk6323v100c-mediabox-q7.dtb
       # 单板配置层
       FRAGMENT: kernel.config
-      # 实机分区：boot 起始 112M、长 60M；dtbo 起始 50M、长 2M
-      BOOT_PART: /dev/mmcblk0p15
-      BOOT_PART_LIMIT_MB: "60"
-      DTBO_PART: /dev/mmcblk0p10
-      # ★ 与上面那个 60M 不是一回事：U-Boot 启动内核前会检查 uImage 的数据大小
-      #   （ih_size），超过它编译时的 CONFIG_SYS_BOOTM_LEN 就打印
-      #     "Image too large: increase CONFIG_SYS_BOOTM_LEN"
-      #   并复位（表现为红灯循环重启）。已确认的两个边界：
-      #     · 下界 —— 作者原厂 boot.img 14,028,808 字节（ih_size 14,028,744）
-      #       能正常启动 → 上限 ≥ 13.38MiB；
-      #     · 上界 —— 本仓库上一版约 15MB 的镜像被同一台机器拒绝 → 上限 < 15MB。
-      #   故真实上限落在 (13.38MiB, 15MB) 之间，最可能是 14MiB（0xE00000）。
-      #   U-Boot 的 bootcmd 一次只读 30720 块 = 15MiB，读窗口也在这条线上。
-      #   这里取 13MiB 作为目标：低于已确认能启动的 13.38MiB，留出余量；
-      #   超过就中止，不产出刷进去会变砖的镜像。
-      #   注意：不要指望 gzip 绕过去 —— bootm 的 gzip 分支把 CONFIG_SYS_BOOTM_LEN
-      #   当作**解压输出缓冲上限**，解压后的 Image 仍必须 ≤ 该上限。
-      BOOT_IMAGE_MAX_MB: "13"
+      # 实机分区（大分区 / 作者 5 分区方案，与 6.18 库一致）：kernel 起始 3M、长 16M
+      KERNEL_PART: /dev/mmcblk0p4
+      KERNEL_PART_LIMIT_MB: "16"
+      # ★ 大分区布局下 p4 整分区就是一枚 16MiB 的 bundle kernel.img：
+      #   -A arm -O u-boot -T standalone -C gzip，载入 0x12000000。
+      #   引导码把 DTB 搬到 0x00020000、arm64 Image 搬到 0x02000000 后进 BL31。
+      #   设备树已内嵌，不再单独刷 dtbo，也不再有 boot（p15）那份 boot.img。
       START_DIY_PATCH: false
 
     steps:
@@ -552,67 +543,12 @@ jobs:
           grep -n 'COMMON_CLK_GK6323V100C' drivers/clk/hisilicon/Kconfig drivers/clk/hisilicon/Makefile
 
 
-      - name: 应用 GK6323 DTB 兜底启动补丁（照搬 Hi3798MV320 逻辑）
+      - name: DTB 兜底补丁（大分区 / bundle 方案下不需要，显式跳过）
         run: |
           set -euo pipefail
-          cd linux_build
-          HS=arch/arm64/kernel/head.S
-
-          # ★ 这里不再用「手写 diff + patch」的办法。手写补丁每增删一行都要人工同步
-          #   @@ 头里的行数与 "N insertions(+)"；写错一行，patch 就当头报
-          #     malformed patch at line NN
-          #   并直接退出，后面的检查一个字都不跑（2026-11-20 那次构建就是如此：
-          #   hunk 头写 @@ -88,6 +88,16 @@，正文却插了 11 行，正确应为 +88,17）。
-          #   改成脚本插入：不涉及行数计数，带幂等哨兵，重复跑只插一次；
-          #   锚点不唯一时直接中止，不做「猜一个位置硬插」。
-          #
-          #   寄存器只用 x20/x21，**绝不碰 x19**：
-          #   x19 由上一行的 record_mmu_state 写入，保存「进内核时 MMU 是否已开」，
-          #   后面 cbnz x19 / mov x0, x19 还要读它。早前那版补丁写 mov x19, x0，
-          #   把 x19 覆盖掉 —— 即使补丁打上了，内核也会走错缓存维护分支。
-          #
-          #   0x03FFC000 的构造必须「低位 movz + 高位 movk」：
-          #     movz x0, #0xc000           → x0 = 0x0000C000
-          #     movk x0, #0x03ff, lsl #16  → x0 = 0x03FFC000
-          #   早前那版写成 movz #0xc000, lsl #16 再 movk #0x03ff, lsl #16，
-          #   两条都左移 16，实际得到的是 0x03FF0000（差了 0xC000），
-          #   内核照样找不到 dtb。
-          #
-          #   ★ 魔数比较有大小端坑：FDT 魔数 0xd00dfeed 在文件里按**大端**存放，
-          #     `ldr w20, [x0]` 按小端读出来是 0xedfe0dd0，直接拿它跟 movz/movk
-          #     拼出的 0xd00dfeed 比较**永远不相等**，兜底分支等于没写。
-          #     故 ldr 之后补一条 `rev w20, w20` 把字节序翻正再比较。
-          if grep -q 'GK6323_DTB_FALLBACK' "$HS"; then
-            echo "OK   已存在 DTB 兜底代码，跳过插入"
-          else
-            N="$(grep -cE '^[[:space:]]*bl[[:space:]]+preserve_boot_args[[:space:]]*$' "$HS" || true)"
-            if [ "$N" -ne 1 ]; then
-              echo "::error::head.S 里 bl preserve_boot_args 出现 $N 次（期望 1 次），拒绝盲目插入"
-              exit 1
-            fi
-            # 用 printf %b 生成带真 tab 的汇编片段：不经 heredoc、不经 yaml 缩进剥离，
-            # 避免「复制粘贴把行首 tab 吃掉」这类只能靠肉眼发现的破坏。
-            printf '%b\n' \
-              '\t/* GK6323_DTB_FALLBACK: U-Boot passes ATAGS addr in x0; if x0 is not a valid FDT, use 0x03FFC000 */' \
-              '\tldr\tw20, [x0]' \
-              '\trev\tw20, w20' \
-              '\tmovz\tw21, #0xd00d, lsl #16' \
-              '\tmovk\tw21, #0xfeed' \
-              '\tcmp\tw20, w21' \
-              '\tb.eq\t1f' \
-              '\tmovz\tx0, #0xc000' \
-              '\tmovk\tx0, #0x03ff, lsl #16' \
-              '1:' > /tmp/gk6323-ins.S
-            awk 'FNR==NR{ins=ins $0 ORS; next}
-                 /^[[:space:]]*bl[[:space:]]+preserve_boot_args[[:space:]]*$/ && !d {printf "%s", ins; d=1}
-                 {print}' /tmp/gk6323-ins.S "$HS" > "$HS.new"
-            mv "$HS.new" "$HS"
-            echo "OK   DTB 兜底代码已插入"
-          fi
-
-          # 插入结果原样打印，便于核对寄存器与地址
-          grep -n -B2 -A11 'GK6323_DTB_FALLBACK' "$HS" || true
-          echo "启动逻辑：内核第一时间校验 x0 中的 dtb 魔数（0xd00dfeed），无效则自动读取 0x03FFC000（p10 固定加载地址）"
+          echo "大分区（5 分区）+ bundle kernel.img 方案下，设备树随 kernel.img 一起进 p4，" 
+          echo "ATF 直接把有效 DTB 指针交给内核，head.S 里针对 p10（0x03FFC000）的兜底逻辑不再需要。" 
+          echo "本步不修改 head.S。"
 
       - name: 部署内核配置并强制关键驱动内置
         run: |
@@ -1171,113 +1107,38 @@ jobs:
             fi
           fi
 
-      - name: 追加设备树并打包 uImage
+      - name: 组装 p4 bundle kernel.img（大分区 / 5 分区方案）
         run: |
           set -euo pipefail
           cd linux_build
           IMG=arch/arm64/boot/Image
           DTB="arch/arm64/boot/dts/hisilicon/$TARGET_DTB"
-          if [ ! -f "$DTB" ]; then
-            echo "::error::设备树不存在: $DTB"
+          [ -f "$DTB" ] || { echo "::error::设备树不存在: $DTB"; exit 1; }
+          [ -f "$IMG" ] || { echo "::error::内核 Image 不存在: $IMG"; exit 1; }
+
+          # 作者/官方 5 分区整机包里，mmcblk0p4（16 MiB）是一枚 legacy uImage：
+          #   -A arm -O u-boot -T standalone -C gzip，载入 = 入口 = 0x12000000。
+          # 解压后三段：引导码 + 真设备树 DTB（0x6380 起）+ arm64 Image（0x9340 起）。
+          # 骨架、DTB/Image 落点与 5 个长度常量全部由 make-bundle-kernel.py 按
+          # 真机实测写入，脚本自带长度自检与 16 MiB 容量自检。
+          python3 ../scripts/make-bundle-kernel.py \
+            --skeleton ../scripts/bundle-skeleton.bin \
+            --image "$IMG" --dtb "$DTB" \
+            --out arch/arm64/boot/kernel.img \
+            --name "GK6323V100C Linux $PATCHES_KERNEL_VERSION"
+
+          echo "=== kernel.img uImage 头信息 ==="
+          mkimage -l arch/arm64/boot/kernel.img
+
+          FSIZE=$(stat -c%s arch/arm64/boot/kernel.img)
+          PART_LIMIT=$((KERNEL_PART_LIMIT_MB * 1024 * 1024))
+          echo "kernel.img 文件大小：$FSIZE 字节 = $((FSIZE/1024/1024)) MiB"
+          echo "目标分区：$KERNEL_PART（${KERNEL_PART_LIMIT_MB}M）"
+          if [ "$FSIZE" -ne "$PART_LIMIT" ]; then
+            echo "::error::kernel.img 应正好 ${KERNEL_PART_LIMIT_MB}M，实际 $FSIZE 字节"
             exit 1
           fi
-
-          cat "$IMG" "$DTB" > Image-dtb
-
-          ISIZE=$(stat -c%s "$IMG")
-          DTBSIZE=$(stat -c%s "$DTB")
-          MAGIC=$(dd if=Image-dtb bs=1 skip="$ISIZE" count=4 2>/dev/null | od -A n -t x1 | tr -d ' \n\t')
-          echo "Image=$ISIZE 字节, dtb=$DTBSIZE 字节, 追加处魔数=$MAGIC"
-          if [ "$MAGIC" != "d00dfeed" ]; then
-            echo "::error::设备树追加位置错误，魔数不是 d00dfeed"
-            exit 1
-          fi
-
-          # 设备树体积硬校验：引导器 bootcmd 里从 dtbo 分区只读 32 块 = 16KiB 到
-          # 0x03FFC000（紧跟内核加载地址 0x04000000 之前）。dtb 一旦超窗口，
-          # 尾部会被随后读入的内核覆盖，内核解析设备树失败 → 开机红灯循环。
-          # 参照：作者那版 dtbo 里的 dtb 只有 9156 字节；本仓库精简后的 dts
-          # 编出来约 3800 字节，只占窗口 23%，余量充足。故这里可以直接判死。
-          if [ "$DTBSIZE" -gt 16384 ]; then
-            echo "::error::设备树 $DTBSIZE 字节 > 16KiB 读取窗口 —— 刷上去会被截断，内核起不来。"
-            echo "::error::处理：精简 dts/gk6323v100c-mediabox-q7.dts 的节点（先删无消费者的 gpio、未用的 uart2/3、i2c0/1、spi0），"
-            echo "::error::或确认没有给 dtc 加回 -@（-@ 会白白生成 __symbols__ 节点，多占约 900 字节）。"
-            exit 1
-          fi
-
-          mkimage -A arm64 -O linux -T kernel -C none \
-            -a "$UIMAGE_LOADADDR" -e "$UIMAGE_ENTRYADDR" \
-            -n "GK6323V100C Linux $PATCHES_KERNEL_VERSION" \
-            -d Image-dtb arch/arm64/boot/boot.img
-
-          echo "=== uImage 头信息 ==="
-          mkimage -l arch/arm64/boot/boot.img
-
-          # 两个上限别混：① boot 分区容量 60M（写不写得进）
-          #              ② U-Boot 的 CONFIG_SYS_BOOTM_LEN（bootm 收不收）
-          # 上一轮就是栽在第 ② 条：U-Boot 打印
-          #   "Image too large: increase CONFIG_SYS_BOOTM_LEN" 后复位，
-          #   红灯循环重启，内核一次都没加载。
-          PART_LIMIT=$((BOOT_PART_LIMIT_MB * 1024 * 1024))
-          BOOTM_LIMIT=$((BOOT_IMAGE_MAX_MB * 1024 * 1024))
-          FSIZE=$(stat -c%s arch/arm64/boot/boot.img)
-          DSIZE=$(( FSIZE - 64 ))   # 去掉 64 字节 legacy 头，这个才是 bootm 看的数
-
-          echo "uImage 数据大小 ih_size ：$DSIZE 字节 = $((DSIZE/1024/1024)) MiB"
-          echo "boot.img 文件大小        ：$FSIZE 字节 = $((FSIZE/1024/1024)) MiB"
-          echo "对照：作者原厂 boot.img 14,028,808 字节；U-Boot 读取 15,728,640 字节（15MiB）"
-
-          if [ "$FSIZE" -gt "$PART_LIMIT" ]; then
-            echo "::error::boot.img 超过 boot 分区容量（${BOOT_PART_LIMIT_MB}M），写不进去"
-            exit 1
-          fi
-
-          # 把裁剪层那几项的最终取值打出来，便于下一轮继续压。
-          # 这些符号都由 slim.config（裁剪层）关闭，核对时看是否为 n：
-          # 仍是 =y 说明没关掉；=m 多半是被 select 拉起，详见 README 的自检对照表。
-          echo "=== 裁剪层效果核对（关键项应为 n / m）==="
-          for s in DRM MEDIA_SUPPORT ATA MD BLK_DEV_DM IPV6 NETFILTER BT WLAN \
-                   VIRTUALIZATION KVM XEN FTRACE KPROBES BPF_SYSCALL \
-                   RC_CORE HID CPU_FREQ CPU_IDLE ARM_CMN CRYPTO_ZSTD SCSI_UFSHCD \
-                   SND_SOC KALLSYMS ELF_CORE; do
-            V="$(grep -E "^CONFIG_${s}=|^# CONFIG_${s} is not set" .config 2>/dev/null | head -1 || true)"
-            printf '    %-18s %s\n' "$s" "${V:-（不在 .config 中）}"
-          done
-
-          # 体积构成。★ 2026-11-19 修正：上一版直接用 `find . -name '*.o'` 统计，
-          #   把**模块**的 .o 也算了进去 —— 而 Image 里只有 =y 的代码，模块对象对
-          #   Image 体积零贡献。那份清单因此严重失真（排最前的 snd-usb-audio.o
-          #   548KB、snd-pcm.o、ntfs3.o 全是模块），照它裁剪必然打空。
-          #   现在只统计真正进 Image 的东西：vmlinux 各段 + built-in.a 的成员。
-          echo "=== 体积构成（供下一轮继续压）==="
-          [ -f vmlinux ] && ls -l vmlinux && size vmlinux 2>/dev/null || true
-          echo "--- vmlinux 各段（决定 Image 大小的就是这些，按字节降序）---"
-          size -A vmlinux 2>/dev/null | sort -k2 -rn 2>/dev/null | head -20 || true
-          echo "--- 最大的 25 个内置目标文件（built-in.a 成员，模块已排除）---"
-          : > /tmp/builtin.tsv
-          for a in $(find . -name built-in.a -type f 2>/dev/null); do
-            d="${a%/built-in.a}"; d="${d#./}"
-            ar tv "$a" 2>/dev/null | awk -v d="$d" 'NF>=3 && $NF ~ /\.o$/ {printf "%d\t%s/%s\n", $3, d, $NF}' >> /tmp/builtin.tsv || true
-          done
-          echo "内置目标文件条目数：$(wc -l < /tmp/builtin.tsv)"
-          sort -rn /tmp/builtin.tsv 2>/dev/null | head -25 || true
-          echo "--- 内置体积按顶层目录汇总 ---"
-          awk -F'\t' '{split($2,p,"/"); a[p[1]]+=$1} END{for (k in a) printf "%10d\t%s\n", a[k], k}' \
-            /tmp/builtin.tsv | sort -rn 2>/dev/null | head -15 || true
-          echo "--- 模块（不进 Image，仅供核对）---"
-          find . -name '*.ko' -type f -printf '%s\t%p\n' 2>/dev/null | sort -rn 2>/dev/null | head -10 || true
-
-          if [ "$DSIZE" -gt "$BOOTM_LIMIT" ]; then
-            echo "::error::镜像 $DSIZE 字节 > 目标上限 $BOOTM_LIMIT 字节（${BOOT_IMAGE_MAX_MB}MiB），超出 $(( (DSIZE - BOOTM_LIMIT) / 1024 )) KiB"
-            echo "::error::已确认能启动的原厂 ih_size 是 14,028,744 字节；刷上去会停在 'Image too large: increase CONFIG_SYS_BOOTM_LEN' 并红灯循环重启。"
-            echo "::error::故这里中止，不发布不可刷的镜像。继续压的入口：看上面「最大的 25 个内置目标文件」与「vmlinux 各段」，"
-            echo "::error::在 slim.config（裁剪层，只写 # CONFIG_XXX is not set）里关掉对应子系统；若要保留功能就编成模块，"
-            echo "::error::把对应的 =m 写进 $FRAGMENT（功能层，只写启用项）。两层不要抢同一个符号，否则谁生效只看文件顺序。"
-            echo "::error::★ 注意：Image 里只装 =y 的代码，=m 的驱动对体积零贡献 —— 别拿模块对象当裁剪依据。"
-            exit 1
-          fi
-          echo "镜像大小校验通过：$DSIZE ≤ $BOOTM_LIMIT 字节（${BOOT_IMAGE_MAX_MB}MiB）"
-
+          echo "大小校验通过：kernel.img = $FSIZE 字节，整刷 $KERNEL_PART"
       - name: 整理产物
         run: |
           set -euo pipefail
@@ -1285,45 +1146,25 @@ jobs:
           rm -rf out
           mkdir -p out
           KREL="$(make -s ARCH="$ARCH" kernelrelease)"
-          cp arch/arm64/boot/boot.img out/boot.img
+          cp arch/arm64/boot/kernel.img out/kernel.img
           cp arch/arm64/boot/Image out/Image
-          # 符号表：CONFIG_KALLSYMS 关掉后 oops 只打裸地址（pc : 0xffffffc0…），
-          #   必须用同一次构建的 System.map 反查函数名；不进 Image，不影响体积
           if [ -f System.map ]; then
             cp System.map out/System.map
-            echo "System.map：$(stat -c%s System.map) 字节 —— 已随产物上传，可把 oops 裸地址反查成函数名"
-          else
-            echo "警告：构建目录没有 System.map；如需解析 oops，请取构建目录里的 vmlinux（保留 ELF 符号表）" | tee out/System.map
           fi
-          # 单独发一份 dtb：真机运行时的设备树来自 dtbo 分区，这一份必须写入 p10
+          # 设备树已内嵌进 kernel.img，这里单独发一份仅供核对
           cp "arch/arm64/boot/dts/hisilicon/$TARGET_DTB" out/
-          # 刷机包格式的 dtbo.img：正好 2MiB（= p10 分区大小），全零补齐后再把 dtb 覆盖到开头。
-          #   与作者原厂 dtbo.img 逐字节同构（原厂：dtb 9156 字节 + 全零补到 2MiB）。
-          #   TTL 刷机时可以直接 tftp 整块写 p10，不必再自己算 dtb 实际长度、也不必先擦。
-          DTBO_BYTES=$((2 * 1024 * 1024))
-          dd if=/dev/zero of="out/dtbo.img" bs=4096 count=$((DTBO_BYTES / 4096)) status=none
-          dd if="out/$TARGET_DTB" of="out/dtbo.img" conv=notrunc status=none
-          DTBO_SZ=$(stat -c%s "out/dtbo.img")
-          [ "$DTBO_SZ" -eq "$DTBO_BYTES" ] || { echo "::error::dtbo.img 大小 $DTBO_SZ != $DTBO_BYTES"; exit 1; }
-          DTBO_MAGIC=$(od -A n -t x1 -N 4 "out/dtbo.img" | tr -d ' \n\t')
-          [ "$DTBO_MAGIC" = "d00dfeed" ] || { echo "::error::dtbo.img 魔数 $DTBO_MAGIC != d00dfeed"; exit 1; }
-          DTBO_TOTAL=$(od -A n --endian=big -t u4 -j 4 -N 4 "out/dtbo.img" | tr -d ' \n\t')
-          [ "$DTBO_TOTAL" -eq "$(stat -c%s "out/$TARGET_DTB")" ] || { echo "::error::dtbo.img 里的 FDT totalsize=$DTBO_TOTAL 与 dtb 文件大小不符"; exit 1; }
-          echo "dtbo.img：$DTBO_SZ 字节（2MiB），FDT totalsize=$DTBO_TOTAL，内嵌 dtb 与 out/$TARGET_DTB 同源"
           cp .config "out/config-$KREL"
           make ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" INSTALL_MOD_PATH="$PWD/out/_mod" modules_install
           rm -f out/_mod/lib/modules/*/build out/_mod/lib/modules/*/source
           tar -czf out/modules.tar.gz -C out/_mod .
           rm -rf out/_mod
-          # 生成校验清单，便于上机前后核对
           cd out
-          sha256sum boot.img dtbo.img modules.tar.gz Image "$TARGET_DTB" "config-$KREL" > sha256sums.txt
-          sha256sum System.map >> sha256sums.txt 2>/dev/null || true
+          sha256sum kernel.img modules.tar.gz Image "$TARGET_DTB" "config-$KREL" > sha256sums.txt
+          [ -f System.map ] && sha256sum System.map >> sha256sums.txt || true
           cat sha256sums.txt
           echo "内核 release: $KREL"
           echo "=== 产物列表 ==="
           ls -lh
-
       - name: 上传构建产物
         uses: actions/upload-artifact@v4
         with:
@@ -1339,6 +1180,7 @@ jobs:
           PATCHES_BASE_SHA: ${{ env.PATCHES_BASE_SHA }}
           TARGET_DTB: ${{ env.TARGET_DTB }}
           UIMAGE_LOADADDR: ${{ env.UIMAGE_LOADADDR }}
+          KERNEL_PART: ${{ env.KERNEL_PART }}
         run: |
           set -euo pipefail
           cd linux_build/out
@@ -1346,58 +1188,41 @@ jobs:
           DTB_NAME="${TARGET_DTB}"
 
           cat > RELEASE_NOTES.md <<'EOF'
-          # GK6323V100C 主线内核 @KREL@
+          # GK6323V100C 主线内核 @KREL@（大分区 / 5 分区 bundle）
 
           面向国科微 GK6323V100C（数码视讯 MediaBox Q7，1GiB）的自编译主线内核。
+          产出「大分区（作者 / 官方 5 分区）」布局的 p4 kernel.img，整刷 p4 即可换内核。
 
           ## 说明
 
           - 内核基线：Linux @KREL@（commit @BASE_SHA@）
-          - 补丁来源：histb-mainline_patches，严格应用（--fuzz=0），冲突即回滚
-          - 架构：ARM64 Cortex-A55 + GICv3
-          - 镜像格式：uImage 加载/入口均为 @LOADADDR@，不压缩（-C none）
-          - 设备树：@DTB_NAME@，单独刷入 p10（dtbo）分区
-            **内核内置 DTB 兜底逻辑：启动时自动校验 x0 中的 dtb 地址，无效则自动读取 0x03FFC000（即 p10 加载地址），不需要修改 bootcmd、不需要特殊启动参数，原厂自动启动流程直接生效**
-          - USB 音频：snd-usb-audio 已编译为模块（m），随 modules.tar.gz 一同安装
-          - NFS 客户端：nfs / nfsv3 已编译为模块（m），用于挂载 NAS 音乐目录（不再使用 CIFS）
+          - 镜像格式：p4 bundle uImage，-A arm -O u-boot -T standalone -C gzip，载入 @LOADADDR@
+          - 设备树：@DTB_NAME@ 已内嵌进 kernel.img，随 p4 一起刷，不再单独刷 dtbo
+          - 内核命令行：root=/dev/mmcblk0p5，blkdevparts 为 5 分区（fastboot/bootargs/hwconfig/kernel/rootfs）
+          - USB 音频（snd-usb-audio）与 NFS 客户端随 modules.tar.gz 一同安装
 
           ## 产物
 
           | 文件 | 用途 |
           | --- | --- |
-          | boot.img | 内核镜像，写入 p15（boot）分区 |
-          | @DTB_NAME@ | 设备树原文件，可 `dd` 写入 p10（dtbo）分区 |
-          | dtbo.img | 2MiB 刷机包格式设备树（dtb + 全零补齐），TTL 下可整块 `tftp` + `mmc write` 写 p10 |
-          | modules.tar.gz | 内核模块（含 USB 音频），解压到根目录 / |
+          | kernel.img | 16MiB bundle 内核镜像，写入 @KERNEL_PART@ |
+          | modules.tar.gz | 内核模块，解压到根目录 / |
           | Image | 未打包的裸内核，仅供核对 |
+          | @DTB_NAME@ | 设备树原文件（已内嵌，仅供核对） |
           | config-* | 本次实际使用的内核配置 |
-          | System.map | 内核符号表（不进镜像，用于把 oops 里的裸地址反查成函数名） |
+          | System.map | 内核符号表（用于把 oops 裸地址反查成函数名） |
           | sha256sums.txt | 上述产物的校验值 |
 
-          ## 刷写步骤（顺序不可颠倒）
+          ## 刷写
 
-          1. 备份原 boot 分区：
-          sudo dd if=/dev/mmcblk0p15 of=/root/boot.bak bs=1M conv=fsync
-          2. 先解压模块：`cd / && sudo tar -xzf /tmp/modules.tar.gz && sync`
-          3. 刷内核：`sudo dd if=/tmp/boot.img of=/dev/mmcblk0p15 bs=1M conv=fsync && sync`
-          4. **刷设备树（必须）**：`sudo dd if=/tmp/dtbo.img of=/dev/mmcblk0p10 bs=1M conv=fsync && sync`
-             （也可用 @DTB_NAME@：`sudo dd if=/tmp/@DTB_NAME@ of=/dev/mmcblk0p10 bs=1K conv=fsync && sync`）
-          5. 重启：`sudo reboot`
+          分区表已是大分区（5 分区）时，只换内核：
 
-          或使用脚本：
-          sudo bash scripts/flash-boot.sh -i /tmp/boot.img -m /tmp/modules.tar.gz -d /tmp/@DTB_NAME@
-          
-          ## 回滚
+              sudo dd if=/tmp/kernel.img of=@KERNEL_PART@ bs=1M conv=fsync && sync && sudo reboot
 
-          启动异常时，刷回备份内核：
-          sudo dd if=/root/boot.bak of=/dev/mmcblk0p15 bs=1M conv=fsync && sync && sudo reboot
-          
-          ## 验证 USB 音频
+          整机（首次）刷写用仓库 flash/分区表_大分区.xml，五项：
+          fastboot / bootargs / hwconfig / kernel / rootfs，rootfs 的 Length="-" 占满余下空间。
+          首次进系统后执行一次：resize2fs /dev/mmcblk0p5
 
-          系统启动后插上 USB 声卡：
-          sudo modprobe snd-usb-audio
-          aplay -l
-          
           EOF
 
           sed -i \
@@ -1405,10 +1230,11 @@ jobs:
             -e "s/@BASE_SHA@/${PATCHES_BASE_SHA}/g" \
             -e "s/@DTB_NAME@/${DTB_NAME}/g" \
             -e "s/@LOADADDR@/${UIMAGE_LOADADDR}/g" \
+            -e "s#@KERNEL_PART@#${KERNEL_PART}#g" \
             RELEASE_NOTES.md
 
           sed -i 's/^ *//' RELEASE_NOTES.md
-          head -20 RELEASE_NOTES.md
+          head -30 RELEASE_NOTES.md
 
       - name: 发布到 GitHub Release-最新版
         uses: softprops/action-gh-release@v2
@@ -1421,11 +1247,10 @@ jobs:
           replacesArtifacts: true
           artifactErrorsFailBuild: true
           files: |
-            linux_build/out/boot.img
-            linux_build/out/dtbo.img
-            linux_build/out/${{ env.TARGET_DTB }}
+            linux_build/out/kernel.img
             linux_build/out/modules.tar.gz
             linux_build/out/Image
+            linux_build/out/${{ env.TARGET_DTB }}
             linux_build/out/System.map
             linux_build/out/sha256sums.txt
             linux_build/out/config-*
@@ -1441,11 +1266,8 @@ jobs:
           replacesArtifacts: true
           artifactErrorsFailBuild: true
           files: |
-            linux_build/out/boot.img
-            linux_build/out/dtbo.img
-            linux_build/out/${{ env.TARGET_DTB }}
+            linux_build/out/kernel.img
             linux_build/out/modules.tar.gz
             linux_build/out/Image
-            linux_build/out/System.map
-            linux_build/out/sha256sums.txt
+            linux_build/out/${{ env.TARGET_DTB }}
             linux_build/out/config-*
