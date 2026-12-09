@@ -27,7 +27,7 @@
 | 应用 | Lyrion Music Server（`squeezeboxserver`） | 服务单元名 `squeezeboxserver`，uid/gid 1000 |
 | 音乐库 | NAS `192.168.31.60:/mnt/music/music` | **NFS v3** 挂到 `/mnt/NAS`，459 GB |
 | 声音输出 | USB 声卡（`4c4a:4155` Jieli 复合设备） | 板载 ES8316 放弃，见 §5.9 |
-| 存储布局 | eMMC `/dev/mmcblk0` | 根文件系统 = `p18`；见 §2 分区表 |
+| 存储布局 | eMMC `/dev/mmcblk0` | 根文件系统 = `p5`（大分区 / 5 分区）；见 `docs/partition-layout.md` |
 
 ---
 
@@ -92,9 +92,9 @@ mmcblk0: 1M(fastboot),1M(bootargs),1M(hwconfig),16M(kernel),-(rootfs)
 ```
 GK6323V100C
 ├── apply_histb_patches.sh              # 根目录，打补丁入口（CI 调用）
-├── backup/                             # 救砖通道（5 分区口径）
-│   ├── README.md                       # 救砖件清单与口径说明
-│   └── 整机包_大分区.zip                # 作者/官方 5 分区整机包（分区表 XML + 四项镜像）
+├── backup/                             # 救砖通道（大分区 / 5 分区口径）
+│   ├── README.md                       # 救砖件清单、包内各项来源与口径说明
+│   └── HiTool-Debian13.8-Linux-6.18.67-mediabox-q7.zip   # 完整整机包（五项镜像 + 四份分区表 XML）
 ├── docs/
 │   ├── build-and-flash.md
 │   ├── partition-layout.md
@@ -283,7 +283,7 @@ GK6323V100C
 
 1. **只换内核**：把 Release 里的 `kernel.img` 与 `modules.tar.gz` 传到机器，按 `docs/build-and-flash.md` 情形 A 操作 —— **先模块后内核**，写 p4。
 2. **不改 `bootcmd`、不 `saveenv`**：刷完直接 `reset` 即自动进系统。
-3. **`backup/` 是 5 分区口径的救砖通道**：作者/官方 5 分区整机包（含分区表 XML），出问题按 `flash/分区表_大分区.xml` 整机刷回即可（不再有 18 分区的 `boot.img`(p15)、`dtbo.img`(p10)）。
+3. **`backup/` 是 5 分区口径的救砖通道**：`backup/HiTool-Debian13.8-Linux-6.18.67-mediabox-q7.zip` 是完整整机包 —— 五项镜像 + `full` / `first-flash-with-hwconfig` / `kernel-only` / `rootfs-only` 四份分区表 XML，包内 `kernel.img`（1 GiB 适配）与 `fastboot.img`（Q7 原厂）已按本机换过；出问题按 `docs/build-and-flash.md` 走 HiTool 整机刷回（不再有 18 分区的 `boot.img`(p15)、`dtbo.img`(p10)）。
 4. **U 盘救援**：见同目录 `GK6323V100C_U盘救援系统引导与刷机.md`。
 5. **一次只改一个变量**：内存 fix 与看门狗 fix 分两次做，便于定位。
 

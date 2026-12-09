@@ -473,6 +473,9 @@ INFO:    SPSR = 0x3c5
 - 手上有完整救砖包（分区表 XML + 各分区 img）时，走 HiTool 网口烧写：
   芯片档选 **mv200（GK6323）**，按 `flash/分区表_大分区.xml` 刷
   `fastboot` / `bootargs` / `hwconfig` / `kernel` / `rootfs` 五项。
+- 现成整机包在 **`backup/HiTool-Debian13.8-Linux-6.18.67-mediabox-q7.zip`**：
+  首次 / 整机刷用 `first-flash-with-hwconfig.xml`，只换内核用 `kernel-only.xml`，
+  只换根用 `rootfs-only.xml`；包内 `kernel.img` 与 `fastboot.img` 已按本机换过。
 - **大分区布局下没有 `boot`(p15) 与 `dtbo`(p10) 这两项**，别再按原厂 18 分区那套勾选；
   设备树已内嵌进 `kernel.img`，随 p4 一起刷。
 - `fastboot.img` 用 Q7 原厂那份，`hwconfig.img` 用 `cm311-5s-idgen.exe` 生成，
