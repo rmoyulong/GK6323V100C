@@ -63,6 +63,21 @@ request_firmware 找不到固件、报 marlin download timeout。
      驱动真正编进 ko 的代码只用这些旧接口，of_get_named_gpio() 的调用点
      全部落在未启用的 CONFIG_WCN_PARSE_DTS 分支，不参与编译。
 
+ 15. strncpy() 被内核移除（7.2 起），驱动 8 个文件 15 处在调：
+     按内核版本自适应补一个与旧内核 lib/string.c 逐字一致的 static inline
+     strncpy()，7.1 及更早不定义。
+
+ 16. include/linux/kmod.h 不再包含 include/linux/umh.h（7.4 起；v7.3 及更早仍在）。
+     call_usermodehelper() 与 UMH_WAIT_* 一直声明在 include/linux/umh.h 里，
+     6.18 上驱动是顺 BSP/platform/mdbg_type.h -> <linux/module.h>
+     -> <linux/kmod.h> -> <linux/umh.h> 这条间接链拿到声明的；7.4 砍掉末段
+     （commit d6bfb4a05aff）后链断，编译报
+       platform/rdc_debug.c:81:18: error: implicit declaration of function
+       'call_usermodehelper' [-Werror=implicit-function-declaration]
+       platform/rdc_debug.c:82:17: error: 'UMH_WAIT_PROC' undeclared
+     做法：与第 14 条同一套自适应写法，凡出现 call_usermodehelper( 调用的文件
+     都显式补一次 umh.h 的包含（老内核无此头时退回 kmod.h）。
+
 用法
 ----
   ./scripts/patch-uwe5621-mainline.py <源码根目录> [--check]
@@ -624,6 +639,94 @@ def main():
                   f'（{_sc_done} 个文件）')
         else:
             print('  = 全树未见 strncpy( 调用（上游可能已改用 strscpy）')
+
+    # P16: 新内核 linux/kmod.h 不再包含 linux/umh.h（7.4 起）—— call_usermodehelper()
+    #   call_usermodehelper() 与 UMH_WAIT_* 一直声明在 include/linux/umh.h 里
+    #   （6.18 同、master 同），而驱动并没有直接包含这个头。6.18 上它拿到声明
+    #   靠的是这条间接链：
+    #     BSP/platform/mdbg_type.h -> <linux/module.h> -> <linux/kmod.h>
+    #       -> <linux/umh.h>
+    #   （mdbg_type.h 里那行 #include <linux/module.h> 是链头，module.h 里
+    #     #include <linux/kmod.h> 在 6.18 与 7.4 都在第 18 行、没变。）
+    #   7.4 把最后一段砍掉了：上游 commit d6bfb4a05aff "module: Bring includes
+    #   in linux/kmod.h up to date"（Petr Pavlu，2026-09-11）为把 kmod.h 单独
+    #   预处理的输出从 1.5 MB 压到 10 kB，删掉了其中的 #include <linux/umh.h>
+    #   （同时删掉 gfp.h/stddef.h/compiler.h/workqueue.h/sysctl.h，只留
+    #   compiler_attributes.h / errno.h / types.h）。链在这里断掉，编译报：
+    #     platform/rdc_debug.c:81:18: error: implicit declaration of function
+    #     'call_usermodehelper' [-Werror=implicit-function-declaration]
+    #     platform/rdc_debug.c:82:17: error: 'UMH_WAIT_PROC' undeclared
+    #   实测版本边界：v7.3 及更早的 kmod.h 仍在包含 umh.h（972 字节），
+    #   v7.4-rc1 起已是 849 字节、无 umh.h —— 只有 7.4 才暴露。
+    #   做法：与 P14 同一套自适应写法 —— 显式补一次 umh.h 的包含；万一某个老
+    #   内核没有这个头（5.15 已有，此处只是兜底）则退回 kmod.h，两个分支都不会
+    #   重复声明。扫描整棵源码树，凡出现独立 call_usermodehelper( 调用的 .c/.h
+    #   都补，插入点取该文件第一条 #include 之前。
+    UMH_MARK = '[mainline-7.4-umh]'
+    UMH_BLOCK = (
+        '/* [mainline-7.4-umh] Linux 7.4 起 include/linux/kmod.h 不再包含\n'
+        ' * include/linux/umh.h（上游 commit d6bfb4a05aff "module: Bring includes\n'
+        ' * in linux/kmod.h up to date"，为压缩 kmod.h 的预处理输出）。\n'
+        ' * call_usermodehelper() 与 UMH_* 声明在 umh.h；本文件在 6.18 上是顺\n'
+        ' * <linux/module.h> -> <linux/kmod.h> -> <linux/umh.h> 这条间接链拿到\n'
+        ' * 声明的，7.4 砍掉末段后链断，调用会变成「隐式声明」而报错：\n'
+        ' *   error: implicit declaration of function \'call_usermodehelper\'\n'
+        ' *   error: \'UMH_WAIT_PROC\' undeclared\n'
+        ' * 这里显式补一次包含（老内核若无 umh.h 则退回 kmod.h）。 */\n'
+        '#if defined(__has_include)\n'
+        '#  if __has_include(<linux/umh.h>)\n'
+        '#    include <linux/umh.h>\n'
+        '#  else\n'
+        '#    include <linux/kmod.h>\n'
+        '#  endif\n'
+        '#else\n'
+        '#  include <linux/kmod.h>\n'
+        '#endif\n'
+        '\n'
+    )
+    # 只认「独立的 call_usermodehelper(」：前面的 \w 与 . 用后顾断言排除，
+    # 免得连带匹配 xxx_call_usermodehelper( 或 obj.call_usermodehelper(。
+    _umh_call = re.compile(r'(?<![\w.])call_usermodehelper\s*\(')
+    _umh_inc = re.compile(r'^[ \t]*#[ \t]*include\b', re.M)
+    _umh_todo = _umh_done = 0
+    for _dp, _dns, _fns in os.walk(root):
+        _dns[:] = [d for d in _dns if d != '.git']
+        for _fn in sorted(_fns):
+            if not _fn.endswith(('.c', '.h')):
+                continue
+            _p = os.path.join(_dp, _fn)
+            _rel = os.path.relpath(_p, root).replace(os.sep, '/')
+            # BT/tools/ 是主机端 btsuite 测试工具源码，不参与内核模块编译。
+            if _rel.startswith('BT/tools/'):
+                continue
+            try:
+                _s = open(_p, encoding='utf-8', errors='surrogateescape').read()
+            except OSError:
+                print(f'  ! 读不了 {_rel}（umh.h 兼容包含）')
+                ok = False
+                continue
+            if UMH_MARK in _s:
+                _umh_done += 1
+                continue
+            _n = len(_umh_call.findall(_s))
+            if not _n:
+                continue
+            _umh_todo += 1
+            if check:
+                print(f'  > 将补 umh.h 兼容包含（{_n} 处调用）：{_rel}')
+                continue
+            _m = _umh_inc.search(_s)
+            _at = _m.start() if _m else 0
+            with open(_p, 'w', encoding='utf-8',
+                      errors='surrogateescape') as _f:
+                _f.write(_s[:_at] + UMH_BLOCK + _s[_at:])
+            print(f'  + 已补 umh.h 兼容包含（{_n} 处调用）：{_rel}')
+    if _umh_todo == 0:
+        if _umh_done:
+            print(f'  = 已是目标态（幂等跳过）：umh.h 兼容包含'
+                  f'（{_umh_done} 个文件）')
+        else:
+            print('  = 全树未见 call_usermodehelper( 调用')
 
     print('OK' if ok else 'PARTIAL/FAIL')
     return 0 if ok else 1

@@ -88,7 +88,7 @@
 > 备用位置：把两个固件放进 `firmware-external/uwe5621/`，构建后随 rootfs 分发到
 > `/lib/firmware/uwe5621ds/`。
 
-## 5. mainline 适配补丁（15 组）
+## 5. mainline 适配补丁（16 组）
 
 CoreELEC 源同时面向 Amlogic 5.15 定制内核与 Android common16-6.12，其 Makefile
 默认打开若干「给 5.15 vendor backport」的开关；本项目跑 mainline 6.18.y（6.18 库）
@@ -288,6 +288,48 @@ Goke + GK6323AB 分支引用了两个原厂内核才有的符号，mainline 无�
   独立 `strncpy(` 调用的 `.c`/`.h` 都补，插入点取该文件第一条 `#include` 之前。
 - **为什么可以放心**：补进去的实现与 6.18 上内核自带的那份逐字一致，两个内核树
   行为完全相同；等驱动上游跟进 `strscpy()` 后删掉本段即可。
+
+### 5.16 新内核的 `linux/kmod.h` 不再包含 `linux/umh.h`（2 个文件自适应）
+
+- **现象**：编译当场中断：
+  `BSP/platform/rdc_debug.c:81:18: error: implicit declaration of function
+  'call_usermodehelper' [-Werror=implicit-function-declaration]`，紧跟
+  `BSP/platform/rdc_debug.c:82:17: error: 'UMH_WAIT_PROC' undeclared`。
+- **根因**：`call_usermodehelper()` 与 `UMH_WAIT_*` 一直声明在
+  `include/linux/umh.h`，而驱动**并没有直接包含**这个头，它拿到声明靠的是一条
+  间接链：
+
+  ```text
+  BSP/platform/mdbg_type.h -> <linux/module.h> -> <linux/kmod.h> -> <linux/umh.h>
+  ```
+
+  6.18 的 `kmod.h` 里带着 `#include <linux/umh.h>`，所以链是通的；7.4 把末段砍掉
+  后链就断了。上游改动为 commit `d6bfb4a05aff`（"module: Bring includes in
+  linux/kmod.h up to date"，Petr Pavlu，2026-09-11），理由是把 `kmod.h` 单独
+  预处理的输出从 1.5 MB 压到 10 kB，因此只保留 `compiler_attributes.h`、
+  `errno.h`、`types.h` 三个依赖。`v7.3` 及更早仍在包含 `umh.h`，`v7.4-rc1` 起
+  已无，所以只有 7.4 才暴露。
+- **修法**：与 5.14 同一套自适应写法——凡出现独立 `call_usermodehelper(` 调用的
+  文件，都在第一条 `#include` 之前显式补一次包含：
+
+  ```c
+  #if defined(__has_include)
+  #  if __has_include(<linux/umh.h>)
+  #    include <linux/umh.h>
+  #  else
+  #    include <linux/kmod.h>
+  #  endif
+  #else
+  #  include <linux/kmod.h>
+  #endif
+  ```
+
+  新内核（6.18、7.x，含厂商 5.15）都有 `umh.h`，走第一支；万一某个老内核没有，
+  退回 `kmod.h`（老内核的 `kmod.h` 自带这条链），两个分支都不会重复声明。
+- 涉及文件：`BSP/platform/rdc_debug.c`（**本板会编到**，`CONFIG_WCN_SDIO=y`）、
+  `BSP/platform/gnss/gnss_dump.c`（`CONFIG_WCN_GNSS`）、
+  `BSP/usb/wcn_usb.c`（`CONFIG_WCN_USB`）——后两个在 Goke 分支的 `BSP/Makefile`
+  里都是注释掉的，不参与本板编译，一并补上是为了将来打开这两个宏时不再复现。
 
 ## 6. 模块加载时序
 
