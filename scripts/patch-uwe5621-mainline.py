@@ -1,0 +1,476 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""在 CoreELEC/uwe5631-aml 无线驱动源码上打 mainline linux-6.18.y 适配补丁（幂等）。
+
+为什么需要这些补丁
+------------------
+CoreELEC 的 uwe5631-aml 同时面向 Amlogic 平台（含其 5.15 定制内核）与
+Android common16-6.12。它的 Makefile 默认打开若干「给 5.15 vendor 内核
+backport」的强制开关，而本项目跑的是 mainline linux-6.18.y，这些开关在
+6.18 上会直接导致编译失败：
+
+  1. BSP/Makefile  -DWCN_FILLDIR_RETURNS_INT
+     6.18 的 filldir_t 返回 bool（include/linux/fs.h），强制 int 版
+     find_callback 会「函数指针类型不兼容」编译失败。
+  2. WIFI/Makefile -DWCN_CFG80211_CH_SWITCH_NOTIFY_HAS_PUNCT_BITMAP
+     6.18 的 cfg80211_ch_switch_notify 只有 3 个参数，强制 4 参调用
+     会「too many arguments」编译失败。
+  3. WIFI/Makefile -DWCN_CFG80211_HAS_MLO_LINK_ID
+     6.18 的 cfg80211_ops 本就带 MLO link_id，wcn_kcompat.h 的
+     `#elif LINUX_VERSION_CODE >= 6.1` 已自动提供，强制多余。
+
+另外 Goke + GK6323AB 分支（本板所走分支）引用了两个原厂私有符号，
+mainline 无实现，必须抹平：
+
+  4. gokechip_chip_power() / mmc_sdio_set_detect()
+
+固件路径需要补丁：CoreELEC 源的固件搜索根与 request_firmware 名都写死
+/lib/firmware/unisoc/（BSP/platform/wcn_boot.c 的 UNISOC_FW_PATH_DEFAULT
+与 WCN_FW_REQUEST_NAME、WIFI/dbg_ini_util.c 的 wifi_dbg.ini），与本项目
+rootfs 约定的 /lib/firmware/uwe5621ds/ 不一致，须改回 uwe5621ds，否则
+request_firmware 找不到固件、报 marlin download timeout。
+
+  5. 固件路径 unisoc -> uwe5621ds（wcn_boot.c / rf_marlin3.c / dbg_ini_util.c）
+
+以下八组是 mainline 6.11~6.18 相对 5.15 又发生的变化，CoreELEC 源没覆盖
+（第 13 组是运行期缺陷，其余为编译期/链接期）：
+
+  6. MODULE_IMPORT_NS 参数须为字符串字面量（6.13 起；wcn_boot.c / wl_core.c）
+  7. del_timer()/del_timer_sync() -> timer_delete()/timer_delete_sync()（6.15 移除旧名）
+  8. from_timer() -> timer_container_of()（6.16 改名）
+  9. cfg80211_ops::set_wiphy_params 增 int radio_idx 形参（6.17）
+ 10. wakeup_source 四个旧函数（create/add/remove/destroy）被删除，6.11 起只留
+     wakeup_source_register(dev, name) / wakeup_source_unregister(ws)
+     （BSP/platform/wcn_txrx.c、BSP/sdio/sdiohal_common.c、BSP/sleep/sdio_int.c）
+ 11. mmc_power_up()/mmc_power_off() 不再是公共/导出 API（6.x），
+     sdiohal_resume() 里的主机电源循环在 mainline 上无法调用
+     （BSP/sdio/sdiohal_main.c；该段只在系统 resume 时触发）
+ 12. sched_setscheduler() 自 5.9 起不再对模块导出，改用 sched_set_fifo()/
+     sched_set_fifo_low()（BSP/sdio/sdiohal_tx.c、sdiohal_rx.c、WIFI/rx_msg.c、
+     WIFI/tx_msg.c；BSP/usb/ 与 BSP/pcie/ 的同类调用不在 SDIO 编译范围，保持原样）
+ 13. BT/tty-sdio/tty.c 的 mtty_match_table 缺全零终止项（运行期缺陷）：
+     of_match_node() 靠全零项判断表尾，缺了会沿 .rodata 越界读，踩到模块分配末尾
+     之外的未映射页就在 of_match_node/platform_match 处 Oops —— 装载 sprdbt_tty 时崩。
+
+用法
+----
+  ./scripts/patch-uwe5621-mainline.py <源码根目录> [--check]
+  --check  只报告会改什么，不落盘。
+退出码 0 = 全部就位（含「已是目标态」），1 = 有未匹配项需人工核对。
+"""
+import os
+import sys
+
+
+def main():
+    argv = sys.argv[1:]
+    positional = [a for a in argv if not a.startswith('--')]
+    if len(positional) != 1:
+        print(__doc__)
+        return 2
+    root = positional[0]
+    check = '--check' in argv
+    ok = True
+
+    def patch(rel, old, new, label, count=1):
+        nonlocal ok
+        p = os.path.join(root, rel)
+        if not os.path.exists(p):
+            print(f'  ! 缺文件 {rel}（{label}）')
+            ok = False
+            return
+        s = open(p, encoding='utf-8', errors='surrogateescape').read()
+        if old not in s:
+            if new in s:
+                print(f'  = 已是目标态（幂等跳过）：{label}')
+            else:
+                print(f'  ? 未匹配到原文：{label}  ({rel})')
+                ok = False
+            return
+        if check:
+            print(f'  > 将改：{label}  ({rel})')
+            return
+        open(p, 'w', encoding='utf-8', errors='surrogateescape').write(
+            s.replace(old, new, count))
+        print(f'  + 已写入：{label}  ({rel})')
+
+    def patch_token(rel, old, new, label):
+        """整词替换，允许一个文件里出现多次；文件不含该词时视为通过。"""
+        nonlocal ok
+        p = os.path.join(root, rel)
+        if not os.path.exists(p):
+            print(f'  ! 缺文件 {rel}（{label}）')
+            ok = False
+            return
+        s = open(p, encoding='utf-8', errors='surrogateescape').read()
+        n = s.count(old)
+        if n:
+            if check:
+                print(f'  > 将改 {n} 处：{label}  ({rel})')
+                return
+            open(p, 'w', encoding='utf-8', errors='surrogateescape').write(
+                s.replace(old, new))
+            print(f'  + 已写入 {n} 处：{label}  ({rel})')
+        elif new in s:
+            print(f'  = 已是目标态（幂等跳过）：{label}  ({rel})')
+        else:
+            print(f'  = 本文件不涉及：{label}  ({rel})')
+
+    # P1: BSP/Makefile —— 去掉 filldir int 强制（6.18 是 bool）
+    patch(
+        'BSP/Makefile',
+        '# filldir_t, comment the line back out.\n'
+        'ccflags-y += -DWCN_FILLDIR_RETURNS_INT\n',
+        '# filldir_t, comment the line back out.\n'
+        '#\n'
+        '# [mainline-6.18] 本行已注释：mainline 6.18 的 filldir_t 返回 bool\n'
+        '# （include/linux/fs.h: typedef bool (*filldir_t)(struct dir_context *, ...)），\n'
+        '# 而强制 -D 会让 wcn_parn_parser.c 选用 int 版 find_callback，编译期\n'
+        '# 函数指针类型不兼容报错。注释掉后走源码里\n'
+        '# `#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5,1,0)` 的 bool 分支。\n'
+        '#ccflags-y += -DWCN_FILLDIR_RETURNS_INT\n',
+        'BSP/Makefile 去掉 -DWCN_FILLDIR_RETURNS_INT（6.18 filldir 返回 bool）')
+
+    # P2: WIFI/Makefile —— 去掉两个 5.15 专属 cfg80211 开关
+    patch(
+        'WIFI/Makefile',
+        'ccflags-y += -DWCN_CFG80211_HAS_MLO_LINK_ID\n'
+        'ccflags-y += -DWCN_CFG80211_CH_SWITCH_NOTIFY_HAS_PUNCT_BITMAP\n',
+        '# [mainline-6.18] 以下两行已注释，都是 CoreELEC Amlogic 5.15 内核的强制开关：\n'
+        '#   -DWCN_CFG80211_CH_SWITCH_NOTIFY_HAS_PUNCT_BITMAP 让 cmdevt.c 按 4 参数调用\n'
+        '#     cfg80211_ch_switch_notify(dev, chandef, link_id, punct_bitmap)，而 mainline\n'
+        '#     6.18 的签名只有 3 参数（include/net/cfg80211.h），保留即 too many arguments。\n'
+        '#   -DWCN_CFG80211_HAS_MLO_LINK_ID：mainline 6.18 的 cfg80211_ops 本就带 MLO\n'
+        '#     link_id，wcn_kcompat.h 的 `#elif LINUX_VERSION_CODE >= 6.1` 自动提供，无需强制。\n'
+        '#ccflags-y += -DWCN_CFG80211_HAS_MLO_LINK_ID\n'
+        '#ccflags-y += -DWCN_CFG80211_CH_SWITCH_NOTIFY_HAS_PUNCT_BITMAP\n',
+        'WIFI/Makefile 去掉两个 5.15 专属 cfg80211 开关')
+
+    # P3: wcn_boot.c —— 去掉原厂私有符号 gokechip_chip_power
+    patch(
+        'BSP/platform/wcn_boot.c',
+        'extern int gokechip_chip_power(void *pData, bool bBlocked);\n',
+        '/* [mainline-6.18] gokechip_chip_power() 是原厂私有符号，mainline 无实现，\n'
+        ' * 由下方 gk_gpio_set_value() 的空操作替代。 */\n',
+        'wcn_boot.c 删除 gokechip_chip_power extern')
+    patch(
+        'BSP/platform/wcn_boot.c',
+        'static unsigned int gk_gpio_set_value(unsigned int gpio, unsigned int value)\n'
+        '{\n'
+        '\tgokechip_chip_power(NULL, value ? 0 : 1);\n'
+        '}\n',
+        'static unsigned int gk_gpio_set_value(unsigned int gpio, unsigned int value)\n'
+        '{\n'
+        '\t/* [mainline-6.18] 原厂在此调 gokechip_chip_power()；mainline 无此符号。\n'
+        '\t * 本板 WCN 上电由设备树 mmc-pwrseq(GPIO4_3) 完成，这里空操作。\n'
+        '\t * 原函数本身缺 return，一并补齐。 */\n'
+        '\t(void)gpio;\n'
+        '\t(void)value;\n'
+        '\treturn 0;\n'
+        '}\n',
+        'wcn_boot.c gk_gpio_set_value 改空操作')
+
+    # P4: sdiohal_main.c —— 去掉原厂私有符号 mmc_sdio_set_detect
+    patch(
+        'BSP/sdio/sdiohal_main.c',
+        'extern int mmc_sdio_set_detect(int sdio_det);\n',
+        '/* [mainline-6.18] mmc_sdio_set_detect() 是原厂私有符号，mainline 无实现。 */\n',
+        'sdiohal_main.c 删除 mmc_sdio_set_detect extern')
+    patch(
+        'BSP/sdio/sdiohal_main.c',
+        'void sdiohal_set_card_present(bool enable)\n'
+        '{\n'
+        '\tsdiohal_info("%s enable:%d\\n", __func__, enable);\n'
+        '\tmmc_sdio_set_detect(enable);\n'
+        '}\n',
+        'void sdiohal_set_card_present(bool enable)\n'
+        '{\n'
+        '\t/* [mainline-6.18] 原厂在此调 mmc_sdio_set_detect()；mainline 无此符号。\n'
+        '\t * 本板 SDIO 在线检测由 dwmmc + mmc-pwrseq 负责，这里仅打日志。 */\n'
+        '\tsdiohal_info("%s enable:%d\\n", __func__, enable);\n'
+        '}\n',
+        'sdiohal_main.c sdiohal_set_card_present 去调用')
+
+    # P5: 固件路径 unisoc -> uwe5621ds
+    # CoreELEC 源把固件搜索根与 request_firmware 名都写死 /lib/firmware/unisoc/，
+    # 而本项目 rootfs 约定 /lib/firmware/uwe5621ds/。不改则 request_firmware()
+    # 快路径（WCN_FW_REQUEST_NAME "unisoc/wcnmodem.bin"）与 filp_open 回退循环
+    # 首候选（UNISOC_FW_PATH_DEFAULT）都指向不存在的目录，固件加载失败。
+    # 只替换带目录前缀的串，避开 dts 属性名 "unisoc,uwe_bsp" 等。
+    patch(
+        'BSP/platform/wcn_boot.c',
+        '/lib/firmware/unisoc',
+        '/lib/firmware/uwe5621ds',
+        'wcn_boot.c 固件搜索根 UNISOC_FW_PATH_DEFAULT 改 uwe5621ds', -1)
+    patch(
+        'BSP/platform/wcn_boot.c',
+        'unisoc/wcnmodem.bin',
+        'uwe5621ds/wcnmodem.bin',
+        'wcn_boot.c request_firmware 名改 uwe5621ds/wcnmodem.bin', -1)
+    patch(
+        'BSP/platform/wcn_boot.c',
+        'unisoc/wcnmodem_usb.bin',
+        'uwe5621ds/wcnmodem_usb.bin',
+        'wcn_boot.c request_firmware 名改 uwe5621ds/wcnmodem_usb.bin', -1)
+    patch(
+        'WIFI/rf_marlin3.c',
+        '/lib/firmware/unisoc',
+        '/lib/firmware/uwe5621ds',
+        'rf_marlin3.c 板级 ini 默认目录 WIFI_BOARD_CFG_PATH 改 uwe5621ds', -1)
+    patch(
+        'WIFI/dbg_ini_util.c',
+        '/lib/firmware/unisoc',
+        '/lib/firmware/uwe5621ds',
+        'dbg_ini_util.c wifi_dbg.ini 默认路径改 uwe5621ds', -1)
+
+    # P6: MODULE_IMPORT_NS 参数改为字符串字面量（Linux 6.13 起）
+    #   6.13（torvalds/linux@cdd30eb）把
+    #     #define MODULE_IMPORT_NS(ns) MODULE_INFO(import_ns, __stringify(ns))
+    #   改成
+    #     #define MODULE_IMPORT_NS(ns) MODULE_INFO(import_ns, ns)
+    #   即 ns 从「裸标识符」变成「字符串字面量」。继续写裸标识符，6.18 会把它
+    #   展开成 `...="VFS_internal_..."` 的非法表达式，报
+    #     error: expected ',' or ';' before 'VFS_internal_I_am_really_...'
+    #   这个名字空间 import 本身仍需要（内核把 filp_open/kernel_read/
+    #   kernel_write 挂在该名字空间下，不 import 会被 modpost 拒绝），只改写法。
+    for rel in ('BSP/platform/wcn_boot.c', 'WIFI/wl_core.c'):
+        patch(
+            rel,
+            'MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);',
+            'MODULE_IMPORT_NS("VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver");',
+            'MODULE_IMPORT_NS 改字符串字面量（6.13+）')
+
+    # P7/P8: timer API 改名
+    #   mainline 6.15 移除 del_timer()/del_timer_sync()（改 timer_delete()/
+    #   timer_delete_sync()），6.16 把 from_timer() 改名为 timer_container_of()。
+    #   WIFI 侧这些调用都是无条件的（不在任何 <4.14 的 #else 分支内），6.18 无
+    #   旧名、必须替换。setup_timer()/init_timer() 只出现在
+    #   `#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,14,0)` 的 #else（<4.14）
+    #   分支，6.18 不编译那段，故保持原样。
+    for rel in ('WIFI/cfg80211.c', 'WIFI/qos.c', 'WIFI/reorder.c'):
+        patch_token(rel, 'del_timer_sync(', 'timer_delete_sync(',
+                    'del_timer_sync -> timer_delete_sync（6.15 移除旧名）')
+    for rel in ('WIFI/reorder.c', 'WIFI/tcp_ack.c'):
+        patch_token(rel, 'del_timer(', 'timer_delete(',
+                    'del_timer -> timer_delete（6.15 移除旧名）')
+    for rel in ('WIFI/cfg80211.c', 'WIFI/qos.c', 'WIFI/reorder.c', 'WIFI/tcp_ack.c'):
+        patch_token(rel, 'from_timer(', 'timer_container_of(',
+                    'from_timer -> timer_container_of（6.16 改名）')
+
+    # P9: cfg80211_ops::set_wiphy_params 增 int radio_idx 形参（6.17）
+    #   mainline 6.17 起该回调签名变为
+    #     (struct wiphy *wiphy, int radio_idx, u32 changed)
+    #   驱动仍是 2 参版，会被 -Wincompatible-pointer-types 拒绝。
+    patch(
+        'WIFI/cfg80211.c',
+        'static int sprdwl_cfg80211_set_wiphy_params(struct wiphy *wiphy, u32 changed)',
+        'static int sprdwl_cfg80211_set_wiphy_params(struct wiphy *wiphy, int radio_idx,\n'
+        '\t\t\t\t\t     u32 changed)',
+        'set_wiphy_params 增 int radio_idx 形参（6.17）')
+
+    # P10: wakeup_source API（mainline 6.11 起只保留 register/unregister）
+    #   6.11 删除了 wakeup_source_create()/wakeup_source_destroy()/
+    #   wakeup_source_add()/wakeup_source_remove()，只留
+    #     struct wakeup_source *wakeup_source_register(struct device *dev,
+    #                                                  const char *name);
+    #     void wakeup_source_unregister(struct wakeup_source *ws);
+    #   （见 include/linux/pm_wakeup.h；两者均 EXPORT_SYMBOL_GPL，模块可用）。
+    #   register() 内部就是 create()+add()，且 dev 传 NULL 时跳过 sysfs 挂载
+    #   （drivers/base/power/wakeup.c: `if (!dev || device_is_registered(dev))`），
+    #   对这几个与设备无关的 mdbg/tx/rx/scan 唤醒锁正是原语义。
+    #   旧四函数在 6.18 既无声明也无实现，继续调用直接断编译：
+    #     error: implicit declaration of function 'wakeup_source_create'
+    #     [-Werror=implicit-function-declaration]
+    def patch_wakeup_api(rel):
+        nonlocal ok
+        p = os.path.join(root, rel)
+        if not os.path.exists(p):
+            print(f'  ! 缺文件 {rel}（wakeup_source API）')
+            ok = False
+            return
+        s = open(p, encoding='utf-8', errors='surrogateescape').read()
+        olds = ('wakeup_source_create(', 'wakeup_source_add(',
+                'wakeup_source_remove(', 'wakeup_source_destroy(')
+        if not any(o in s for o in olds):
+            print(f'  = 已是目标态（幂等跳过）：wakeup_source API  ({rel})')
+            return
+        out = []
+        changed = 0
+        for line in s.split('\n'):
+            stripped = line.lstrip()
+            indent = line[:len(line) - len(stripped)]
+            if 'wakeup_source_create(' in line:
+                out.append(line.replace('wakeup_source_create(',
+                                        'wakeup_source_register(NULL, '))
+                changed += 1
+            elif stripped.startswith('wakeup_source_add('):
+                out.append(indent + '/* [mainline-6.18] wakeup_source_add 已并入 '
+                                    'wakeup_source_register（6.11） */')
+                changed += 1
+            elif stripped.startswith('wakeup_source_remove('):
+                out.append(indent + '/* [mainline-6.18] wakeup_source_remove 已并入 '
+                                    'wakeup_source_unregister（6.11） */')
+                changed += 1
+            elif 'wakeup_source_destroy(' in line:
+                out.append(line.replace('wakeup_source_destroy(',
+                                        'wakeup_source_unregister('))
+                changed += 1
+            else:
+                out.append(line)
+        if check:
+            print(f'  > 将改 {changed} 处：wakeup_source API  ({rel})')
+            return
+        open(p, 'w', encoding='utf-8', errors='surrogateescape').write(
+            '\n'.join(out))
+        print(f'  + 已写入 {changed} 处：wakeup_source API  ({rel})')
+
+    for _rel in ('BSP/platform/wcn_txrx.c',
+                 'BSP/sdio/sdiohal_common.c',
+                 'BSP/sleep/sdio_int.c'):
+        patch_wakeup_api(_rel)
+
+    # P11: sdiohal_resume() 里的 mmc_power_off()/mmc_power_up()
+    #   6.18.67 实测：include/linux/mmc/*.h 里已无 mmc_power_up/off 的声明，
+    #   drivers/mmc/core/core.c 里二者虽仍有实现，但都**没有** EXPORT_SYMBOL
+    #   （该文件导出的只有 mmc_detect_change / mmc_detect_card_removed 等）。
+    #   驱动自己补的 extern 声明只能骗过编译，链接 modpost 阶段会被拒：
+    #     ERROR: modpost: "mmc_power_up" [uwe5621_bsp_sdio.ko] undefined!
+    #   这段只出现在 sdiohal_resume()（系统 resume 时执行；GK6323V100C 的
+    #   bring-up 不经过）。做法：给厂商专属的 #if 块再套一层
+    #   `#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 0, 0)`，mainline(>=6.0)
+    #   跳过电源循环，厂商内核（<6.0）原样保留。
+    def patch_guard_6x(rel, old, tag, label):
+        nonlocal ok
+        p = os.path.join(root, rel)
+        if not os.path.exists(p):
+            print(f'  ! 缺文件 {rel}（{label}）')
+            ok = False
+            return
+        s = open(p, encoding='utf-8', errors='surrogateescape').read()
+        marker = 'mmc-power-cycle-%s' % tag
+        if marker in s:
+            print(f'  = 已是目标态（幂等跳过）：{label}')
+            return
+        if s.count(old) != 1:
+            print(f'  ? 未匹配到唯一原文：{label}  ({rel}，命中 {s.count(old)} 次)')
+            ok = False
+            return
+        if check:
+            print(f'  > 将改：{label}  ({rel})')
+            return
+        guard = (
+            '/* [mainline-6.18] %s: mmc_power_up()/mmc_power_off() 已不是\n'
+            '\t * 公共/导出 API（6.18.67 无头文件声明、无 EXPORT_SYMBOL），树外模块\n'
+            '\t * 调用会在 modpost 报 undefined symbol。本段只在系统 resume 时触发，\n'
+            '\t * 本板 bring-up 不经过；仅厂商内核（<6.0）保留主机电源循环。 */\n'
+            '#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 0, 0)\n' % marker)
+        open(p, 'w', encoding='utf-8', errors='surrogateescape').write(
+            s.replace(old, guard + old + '#endif\n', 1))
+        print(f'  + 已写入：{label}  ({rel})')
+
+    patch_guard_6x(
+        'BSP/sdio/sdiohal_main.c',
+        '#if KERNEL_VERSION(4, 18, 20) >= LINUX_VERSION_CODE\n'
+        '\tmmc_power_save_host(p_data->sdio_dev_host);\n'
+        '#else\n'
+        '\tmmc_power_off(p_data->sdio_dev_host);\n'
+        '#endif\n',
+        'off',
+        'sdiohal_main.c resume 电源关上（mainline 跳过主机电源循环）')
+    patch_guard_6x(
+        'BSP/sdio/sdiohal_main.c',
+        '#if KERNEL_VERSION(4, 18, 20) >= LINUX_VERSION_CODE\n'
+        '\tmmc_power_restore_host(p_data->sdio_dev_host);\n'
+        '#else\n'
+        '\tmmc_power_up(p_data->sdio_dev_host, p_data->sdio_dev_host->card->ocr);\n'
+        '#endif\n',
+        'on',
+        'sdiohal_main.c resume 电源打开（mainline 跳过主机电源循环）')
+
+    # P12: sched_setscheduler() -> sched_set_fifo[_low]（mainline >= 5.9 不再导出）
+    #   5.9 起内核移除 sched_setscheduler()/sched_setscheduler_nocheck()/
+    #   sched_setattr() 的导出（理由：不让各驱动自设实时优先级），改用
+    #   意图明确、继续对模块开放的（含 include/linux/sched.h；均
+    #   EXPORT_SYMBOL_GPL）：
+    #     void sched_set_fifo(struct task_struct *p);       // SCHED_FIFO, prio 50
+    #     void sched_set_fifo_low(struct task_struct *p);   // SCHED_FIFO, prio 1
+    #     void sched_set_normal(struct task_struct *p, int nice);
+    #   驱动自己补的 extern 声明只能骗过编译，链接 modpost 会拒：
+    #     ERROR: modpost: "sched_setscheduler" [uwe5621_bsp_sdio.ko] undefined!
+    #   本板走 Goke + GK6323AB 的 SDIO 分支，实际编译到的调用只有四处：
+    #     BSP/sdio/sdiohal_tx.c  SDIO_TX_TASK_PRIO=89 -> sched_set_fifo
+    #     BSP/sdio/sdiohal_rx.c  SDIO_RX_TASK_PRIO=90 -> sched_set_fifo
+    #     WIFI/rx_msg.c          优先级 1            -> sched_set_fifo_low
+    #     WIFI/tx_msg.c          优先级 1            -> sched_set_fifo_low
+    #   （BSP/usb/wcn_usb_rx_tx.c 的 SCHED_RR 调用与 BSP/pcie/edma_engine.c 的
+    #    私有形态调用都不在 CONFIG_WCN_SDIO 的编译范围，未触碰。）
+    #   helper 不接优先级参数：原值 1 用 _low 完全等价；89/90 内核未提供对应
+    #   helper，取 sched_set_fifo（prio 50，仍远高于普通进程）。只服务这一行的
+    #   struct sched_param 声明与 param.sched_priority 赋值一并删除，避免
+    #   unused-but-set-variable 之类告警。
+    def patch_sched_fifo(rel, helper):
+        nonlocal ok
+        p = os.path.join(root, rel)
+        if not os.path.exists(p):
+            print(f'  ! 缺文件 {rel}（sched_setscheduler）')
+            ok = False
+            return
+        s = open(p, encoding='utf-8', errors='surrogateescape').read()
+        if 'sched_setscheduler(' not in s:
+            print(f'  = 已是目标态（幂等跳过）：sched_setscheduler -> {helper}  ({rel})')
+            return
+        out, n_call, n_clean = [], 0, 0
+        for line in s.split('\n'):
+            stripped = line.lstrip()
+            indent = line[:len(line) - len(stripped)]
+            if stripped.startswith('sched_setscheduler(') and 'SCHED_FIFO' in stripped:
+                out.append(indent + helper + '(current);')
+                n_call += 1
+            elif stripped.startswith('param.sched_priority') and '=' in stripped:
+                n_clean += 1
+            elif stripped.startswith('struct sched_param') and stripped.endswith('param;'):
+                n_clean += 1
+            else:
+                out.append(line)
+        if check:
+            print(f'  > 将改 {n_call} 处调用、清理 {n_clean} 处声明/赋值 -> {helper}  ({rel})')
+            return
+        open(p, 'w', encoding='utf-8', errors='surrogateescape').write('\n'.join(out))
+        print(f'  + 已写入 {n_call} 处调用、清理 {n_clean} 处声明/赋值 -> {helper}  ({rel})')
+
+    for _rel in ('BSP/sdio/sdiohal_tx.c', 'BSP/sdio/sdiohal_rx.c'):
+        patch_sched_fifo(_rel, 'sched_set_fifo')
+    for _rel in ('WIFI/rx_msg.c', 'WIFI/tx_msg.c'):
+        patch_sched_fifo(_rel, 'sched_set_fifo_low')
+
+    # P13: BT/tty-sdio/tty.c —— mtty_match_table 补齐全零终止项
+    #   驱动里一共四张 of_device_id 表（BSP 两张、WIFI 一张、BT 一张），只有这张
+    #   漏了终止项。of_match_node() 的遍历是（drivers/of/base.c，6.18.67 同款）：
+    #     for (; matches->name[0] || matches->type[0] || matches->compatible[0]; matches++)
+    #   靠末尾一条全零项收尾；缺了它会一直往 .rodata 后面越界读，一旦踩到模块
+    #   分配末尾之外的未映射页就 Oops：
+    #     Unable to handle kernel paging request ... of_match_node+0x6c
+    #     <- of_match_device <- platform_match <- __driver_attach
+    #     <- __platform_driver_register <- init_module [sprdbt_tty]
+    #   表现为 insmod sprdbt_tty.ko 段错误、蓝牙出不来（无 hci0），且该模块会以
+    #   Loading 态残留在 /proc/modules。补一条 { } 即可。
+    patch(
+        'BT/tty-sdio/tty.c',
+        'static const struct of_device_id mtty_match_table[] =\n'
+        '{\n'
+        '    { .compatible = "sprd,mtty", },\n'
+        '};\n',
+        'static const struct of_device_id mtty_match_table[] =\n'
+        '{\n'
+        '    { .compatible = "sprd,mtty", },\n'
+        '    /* [mainline-6.18] 必须有全零终止项：of_match_node() 靠它判断表尾，\n'
+        '     * 缺了会沿 .rodata 越界读，踩到模块末尾未映射页即 Oops（装载即崩）。 */\n'
+        '    { },\n'
+        '};\n',
+        'tty.c 给 mtty_match_table 补 of_match_node 终止项')
+
+    print('OK' if ok else 'PARTIAL/FAIL')
+    return 0 if ok else 1
+
+
+sys.exit(main())

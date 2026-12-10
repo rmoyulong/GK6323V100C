@@ -79,6 +79,13 @@ mmcblk0: 1M(fastboot),1M(bootargs),1M(hwconfig),16M(kernel),-(rootfs)
 
 ---
 
+### 2.3 板载无线（UWE5621DS）
+
+- 模组：紫光展锐 **UNISOC UWE5621DS**（Marlin3E 固件）；Wi-Fi 802.11 a/b/g/n/ac 2T2R 双频走 **SDIO（mmc1，`0xf9c40000`）**，蓝牙走 **TTY over SDIO**；复位脚 **GPIO4_3**。
+- 驱动不在主线：`scripts/fetch-uwe5622.sh` 拉 CoreELEC/uwe5631-aml 源（`linux-5.15` 分支的 Goke + GK6323AB 子分支），编出 `uwe5621_bsp_sdio.ko` / `sprdwl_ng.ko` / `sprdbt_tty.ko`，随 `modules.tar.gz` 装到 `/lib/modules/<release>/extra/uwe5621/`。
+- 固件放板上 `/lib/firmware/uwe5621ds/`（`wcnmodem.bin` + wifi ini），**既不进 `kernel.img`，也不进 `modules.tar.gz`**；落位说明见 `firmware-external/uwe5621/README.txt`。
+- 板端套件在 `board/uwe5621/`：`install.sh` 装 systemd 单元与每 60 秒重试的蓝牙配对定时器，`add_wifi.sh` 做加载自检。
+
 ## 3. 软件栈与仓库结构
 
 ### 3.1 仓库
@@ -95,25 +102,36 @@ GK6323V100C
 ├── backup/                             # 救砖通道（大分区 / 5 分区口径）
 │   ├── README.md                       # 救砖件清单、包内各项来源与口径说明
 │   └── HiTool-Debian13.8-Linux-6.18.67-mediabox-q7.zip   # 完整整机包（五项镜像 + 四份分区表 XML）
+├── board/                              # 板端脚本
+│   ├── add_wifi.sh                     # 无线加载自检
+│   └── uwe5621/                        # 板载无线套件：加载 / 联网 / 自愈 / systemd 单元
 ├── docs/
 │   ├── build-and-flash.md
 │   ├── partition-layout.md
 │   └── troubleshooting.md
+├── drivers-external/                   # 树外驱动（源码由 CI 运行时拉取，不入库）
+│   ├── README.uwe5621ds.md             # UWE5621DS 端口说明与排障
+│   └── uwe5621/                        # 占位目录，由 scripts/fetch-uwe5622.sh 填充
 ├── dts/
 │   ├── check-dts.py                    # 设备树静态校验
 │   ├── gk6323v100c-mediabox-q7.dts     # ★ 本机构建用（1 GiB），产物 gk6323v100c-mediabox-q7.dtb
 │   ├── gk6323v100c-chaoge-z71a.dts      # 2 GiB 朝歌 Z71A（2G 工作流构建）
 │   └── gk6323v100c-chaoge-z71a-auto-mac.dts   # 同上，MAC 构建时注入
+├── firmware-external/                  # 无线固件落位说明（固件文件本身放板上）
+│   └── uwe5621/
 ├── flash/                              # 大分区落地件
 │   ├── 分区表_大分区.xml                # fastboot/bootargs/hwconfig/kernel/rootfs 五项，rootfs 占满余下
 │   └── README.md                       # 分区表 / p4 kernel.img 内部布局 / 刷写顺序
+├── gk6323-cru-reference/               # 原厂反编译设备树与 CRG 参考（核对寄存器口径）
+├── patches/                            # 内核补丁
+│   └── 900-01-clk-add-gk6323v100c-crg-driver.patch   # CRG 门控与复位驱动
 ├── .github/workflows/gk6323.yml        # 主构建工作流（1 GiB 本机）
 ├── .github/workflows/gk6323-2G.yml     # 2 GiB 版工作流（朝歌 Z71A）
 ├── .github/workflows/create_trixie_rootfs.yaml   # rootfs 生成
 ├── kernel.config                       # 功能配置层（只写启用项）
 ├── slim.config                         # 裁剪配置层（只写关闭项）
 ├── README.md
-└── scripts/{check-board-dtbo.sh, up_from_usr.sh, verify-device.sh}
+└── scripts/                            # 构建与板端脚本（bundle 组装、驱动拉取、补丁、打包、刷写）
 ```
 
 ### 3.3 工作流关键变量（基线值）

@@ -1,0 +1,42 @@
+# UWE5621DS 站点配置 —— 模板（Q7 / GK6323V100C）
+# ---------------------------------------------------------------------------
+# 复制到 /etc/uwe5621.conf 后按自己的环境改。
+# 该文件含 SSID / 密码 / BSSID，已被 .gitignore 排除，永远不要提交实填版本。
+#   sudo cp board/uwe5621/uwe5621.conf.example /etc/uwe5621.conf
+#   sudo chmod 600 /etc/uwe5621.conf
+#   sudo nano /etc/uwe5621.conf
+# ---------------------------------------------------------------------------
+
+# UWE5621DS WiFi 网卡名
+UWE_WLAN_IF="wlan0"
+
+# wlan0 的地址与 AP 是否由 netplan 管（本板默认 1）。
+#   1 = netplan 管（本套件只加载驱动、关省电，不碰 IP / 不改路由）
+#   0 = 改用 NetworkManager profile 管（此时才用 apply-nm-profiles.sh）
+UWE_NETPLAN_MANAGED="1"
+
+# 网关，仅用于链路质量探测，绝不用于改路由
+UWE_GATEWAY="192.168.1.1"
+
+# SDIO 路径的保守 MTU
+UWE_MTU="1400"
+
+# wlan0 的路由 metric。本板 netplan 里 wlan0=100、eth0=300，
+# 即 wlan0 优先。保持与 netplan 一致，本套件不主动改。
+UWE_WIFI_ROUTE_METRIC="100"
+
+# 蓝牙 tty 节点（sprdbt_tty 暴露的 TTY over SDIO 端口）
+UWE_BT_NODE="/dev/ttyBT0"
+
+# 蓝牙等待 wlan0 关联的最长秒数；超时不启 BT（不做 RF 上电）
+UWE_WIFI_WAIT_S="150"
+
+# —— 以下仅在 UWE_NETPLAN_MANAGED=0（改用 NM profile）时才用到 ——
+UWE_PRIMARY_SSID="xiaolin_2.4G"
+UWE_PRIMARY_UUID=""
+UWE_PRIMARY_BSSID=""
+UWE_FALLBACK_SSID=""
+UWE_FALLBACK_UUID=""
+
+# 可选：RX-stall 守卫（会卸载模块，默认关；dmesg 出现 "RX no progress" 再开）
+UWE_ENABLE_GUARD="0"

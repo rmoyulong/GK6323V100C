@@ -30,3 +30,12 @@ Image-dtb
 
 # 日志
 *.log
+
+# 树外无线驱动源码（CI 运行时由 scripts/fetch-uwe5622.sh 拉取，不入库）
+drivers-external/uwe5621/*
+!drivers-external/uwe5621/.gitkeep
+
+# 板端无线套件的站点配置（含真实 SSID / 密码 / BSSID，永不提交）
+board/uwe5621/uwe5621.conf
+*.nmconnection
+!*.nmconnection.example

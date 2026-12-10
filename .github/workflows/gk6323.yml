@@ -223,6 +223,22 @@ jobs:
           echo "=== 补丁后确认 ===（本仓库设备树自带，不再要求补丁库含 mv200h 板级 dts）"
           ls arch/arm64/boot/dts/hisilicon/ | head -20 || true
 
+      - name: 拉取树外无线驱动（UWE5621DS，可选）
+        continue-on-error: true
+        run: |
+          export GIT_TERMINAL_PROMPT=0
+          chmod +x scripts/fetch-uwe5622.sh
+          ./scripts/fetch-uwe5622.sh \
+            || echo "拉取失败，跳过树外无线驱动（不影响内核本体构建）"
+
+      - name: 给内核树打 UWE5621DS 蓝牙 init 补丁
+        run: |
+          set -euo pipefail
+          chmod +x scripts/patch-kernel-bt-marlin3e.py
+          # 给主线内核：Marlin3E 固件不响应的两条 HCI 初始化命令（WRITE_INQUIRY_MODE /
+          # WRITE_DEF_LINK_POLICY）在编译期跳过，否则 BlueZ init 序列超时、hci0 起不来。
+          # 参数是内核树路径，本仓库的树在 linux_build/（6.18 库叫 kernel/）。
+          python3 scripts/patch-kernel-bt-marlin3e.py linux_build
 
       - name: 部署 GK6323V100C CRG 门控与复位驱动
         run: |
@@ -1155,6 +1171,53 @@ jobs:
           cp "arch/arm64/boot/dts/hisilicon/$TARGET_DTB" out/
           cp .config "out/config-$KREL"
           make ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" INSTALL_MOD_PATH="$PWD/out/_mod" modules_install
+
+          # === 树外无线驱动 UWE5621DS（CoreELEC/uwe5631-aml 源，Goke GK6323AB 分支）===
+          # 三个 kbuild 外部模块，顺序 BSP -> WIFI -> BT（后两个解析 BSP 导出的符号）。
+          # 与 6.18 库同一份源、同一组开关；源码由前面「拉取树外无线驱动」步骤经
+          # scripts/fetch-uwe5622.sh 拉到仓库根 drivers-external/uwe5621/。
+          # ★ 必须落在 modules_install 之后：先让内核自带模块就位，再把树外 ko 补进
+          #   同一个 /lib/modules/<KREL>/extra/uwe5621/，最后 depmod 统一刷新依赖。
+          # ★ 不用 MODTREE 拼 glob 再删：out/_mod 是临时的安装根，KREL 已由上面
+          #   make -s kernelrelease 取得，直接拼绝对路径最稳。
+          UWE_SRC="$GITHUB_WORKSPACE/drivers-external/uwe5621"
+          MODTREE="$PWD/out/_mod/lib/modules/$KREL"
+          UWE_GK=(CFG_GK_WIFI_DEVICE_UWE5621=y CFG_GK_WIFI_GK6323AB=y)
+          if [ -f "$UWE_SRC/BSP/Makefile" ]; then
+            echo "== 编译树外 UWE5621DS 驱动（CoreELEC 源 / Goke GK6323AB 分支）"
+            # BSP：芯片上电/固件下载底座，先编，导出符号给后两个模块。
+            make M="$UWE_SRC/BSP" \
+              ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" KERNELRELEASE="$KREL" \
+              "${UWE_GK[@]}" modules
+            # WIFI：sprdwl_ng.ko。UNISOC_WIFI_CUS_CONFIG 必须是「目录」（固件与
+            # wifi ini 都按它寻址），写成文件路径会让固件搜索落空。
+            make M="$UWE_SRC/WIFI" \
+              ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" KERNELRELEASE="$KREL" \
+              "${UWE_GK[@]}" \
+              UNISOC_WIFI_CUS_CONFIG="/lib/firmware/uwe5621ds" modules
+            # BT：sprdbt_tty.ko。CURFOLDER 指向 BSP，取它的导出符号表。
+            make M="$UWE_SRC/BT/tty-sdio" \
+              ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" KERNELRELEASE="$KREL" \
+              "${UWE_GK[@]}" \
+              CURFOLDER="$UWE_SRC/BSP" modules
+
+            mkdir -p "$MODTREE/extra/uwe5621"
+            for ko in uwe5621_bsp_sdio.ko sprdwl_ng.ko sprdbt_tty.ko; do
+              f="$(find "$UWE_SRC" -name "$ko" -print -quit)"
+              if [ -z "$f" ]; then
+                echo "::error::缺少树外模块 $ko（源里没编出来）"
+                exit 1
+              fi
+              cp -f "$f" "$MODTREE/extra/uwe5621/$ko"
+              aarch64-linux-gnu-strip --strip-unneeded "$MODTREE/extra/uwe5621/$ko" || true
+              echo "  + extra/uwe5621/$ko"
+            done
+            depmod -b "$PWD/out/_mod" "$KREL"
+            echo "  depmod 已含 uwe5621_bsp_sdio / sprdwl_ng / sprdbt_tty"
+          else
+            echo "== 无 $UWE_SRC/BSP/Makefile，跳过树外无线驱动（只影响 Wi-Fi/蓝牙，内核本体照发）"
+          fi
+
           rm -f out/_mod/lib/modules/*/build out/_mod/lib/modules/*/source
           tar -czf out/modules.tar.gz -C out/_mod .
           rm -rf out/_mod

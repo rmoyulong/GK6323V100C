@@ -1,0 +1,15 @@
+[Unit]
+Description=Retry UWE5621DS Bluetooth attach until hci0 appears (networkd friendly)
+Documentation=file:///opt/uwe5621/README.md
+
+[Timer]
+# 开机 90s 先试一次；此后每当 uwe5621-bt.service 跑完（inactive/dead）就隔 60s 再试。
+# 关联成功、hci0 挂上后，bt-load.sh 会在开头秒退，重复调用零开销；
+# 若 wlan0 迟迟不关联（例如 AP 侧故障），本定时器就是唯一的自动重试路径，
+# 因为本板 netplan 走 systemd-networkd，没有 NetworkManager dispatcher。
+OnBootSec=90s
+OnUnitInactiveSec=60s
+Unit=uwe5621-bt.service
+
+[Install]
+WantedBy=timers.target

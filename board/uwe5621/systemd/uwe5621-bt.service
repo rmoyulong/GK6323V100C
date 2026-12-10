@@ -1,0 +1,19 @@
+[Unit]
+Description=UWE5621DS Bluetooth (starts ONLY after wlan0 associated)
+Documentation=file:///opt/uwe5621/README.md
+After=uwe5621-wifi.service
+Wants=uwe5621-wifi.service
+Before=bluetooth.service
+
+[Service]
+Type=oneshot
+# 刻意不设 RemainAfterExit=yes：本单元会被 uwe5621-bt-retry.timer 反复拉起，
+# 每跑完一次要回到 inactive(dead)，定时器（OnUnitInactiveSec=60s）才能再触发一次，
+# 直到 wlan0 关联、hci0 挂好（届时 bt-load.sh 在开头秒退）。
+ExecStart=/opt/uwe5621/bt-load.sh
+TimeoutStartSec=300
+KillMode=process
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target

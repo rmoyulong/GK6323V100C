@@ -1,0 +1,7 @@
+[Unit]
+Description=UWE5621DS conservative WiFi keepalive
+Documentation=file:///opt/uwe5621/README.md
+
+[Service]
+Type=oneshot
+ExecStart=/opt/uwe5621/keepalive.sh
