@@ -3,13 +3,15 @@
 """
 check-dts.py —— 设备树静态校验（沙箱无 dtc 时的等价兜底）
 
-做五件事：
+做六件事：
   1. 去注释后检查 {} 是否平衡
   2. 逐条检查属性是否以 ';' 收尾（漏分号是 dtc 最常见的报错），
      属性值跨行时以 '<' '(' '[' 或 ',' 结尾视为续行
   3. 收集 label 定义与 &label 引用，检查引用是否都有定义
   4. 每个节点的**直接** reg（不在更深花括号内）首地址与节点名 @地址 一致
   5. 同一节点内 reg 的地址组数与 size 组数配平
+  6. 拒绝 C 预处理指令（#include / #define 等）：本仓库的设备树由工作流用
+     内核自带 dtc 直接编译、不过 C 预处理器，# 属性名只允许 *-cells 结尾
 
 退出码：0 全过；1 有 ERROR。
 """
@@ -165,6 +167,16 @@ for m in node_re.finditer(body):
     if phys != int(addr, 16):
         errors.append("节点 %s@%s 的地址与 reg 首地址 0x%x 不一致"
                       % (name, addr, phys))
+
+# --- 6. C 预处理指令检查（dtc 不跑 C 预处理器）---
+# 构建时工作流用内核自带的 dtc 直接编译本文件，dtc 不跑 C 预处理器：出现
+# #include / #define 之类会被词法器当成属性名（如同 #address-cells），紧跟一个
+# '<' 或数值立刻报 "syntax error"。合法属性名一律以 "-cells" 结尾，据此放行。
+for lineno, raw in enumerate(body.splitlines(), 1):
+    m = re.match(r"\s*#\s*([A-Za-z_][\w-]*)", raw)
+    if m and not m.group(1).endswith("-cells"):
+        errors.append("第 %d 行疑似 C 预处理指令（dtc 不跑预处理器，必报 syntax error）：%s"
+                      % (lineno, raw.strip()[:70]))
 
 print("文件：%s" % path)
 print("花括号结尾深度：%d" % depth)

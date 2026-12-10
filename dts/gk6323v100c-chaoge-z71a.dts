@@ -49,6 +49,19 @@
 
 /dts-v1/;
 
+/*
+ * ★ 本文件必须"自包含"：不得出现 #include，也不得引用任何宏，需要的常量
+ *   一律直接写字面量。
+ *
+ *   构建时由工作流用内核自带的 dtc 直接编译本文件（见 .github/workflows/
+ *   gk6323.yml 的「编译仓库自带的 GK6323V100C 设备树」一步），而 dtc **不跑
+ *   C 预处理器**：#include 会被词法器当成属性名（如同 #address-cells），
+ *   紧跟一个 '<' 立刻报
+ *       dts/gk6323v100c-mediabox-q7.dts:49.1-9 syntax error
+ *   （2026-12-10 就这么挂过一次）。走内核 Makefile 的 dtbs 目标才会先过 cpp，
+ *   本仓库是绕开它手编的，所以没这层保护。
+ */
+
 / {
 	model = "ChaoGe Z71A (GK6323V100C) ARM64";
 	compatible = "chaoge,z71a", "goke,gk6323v100c";
@@ -65,6 +78,31 @@
 		/* 与 bootargs 分区一致；root= 亦由此下发 */
 		bootargs = "earlycon=pl011,mmio32,0xf8b00000,115200n8 console=ttyAMA0,115200n8 console=tty0 clk_ignore_unused net.ifnames=0 root=/dev/mmcblk0p5 rootfstype=ext4 rootwait rw panic=-1 fsck.mode=force fsck.repair=yes blkdevparts=mmcblk0:1M(fastboot),1M(bootargs),1M(hwconfig),16M(kernel),-(rootfs)";
 		stdout-path = "serial0:115200n8";
+	};
+
+	/*
+	 * SDIO Wi-Fi 上电复位时序（UWE5621DS）。
+	 *
+	 * 板载无线模组：紫光展锐 UNISOC UWE5621DS（Wi-Fi 802.11 a/b/g/n/ac 双频
+	 * 2T2R 走 SDIO，蓝牙走 TTY over SDIO）。复位脚 GPIO4_3，低->高，
+	 * 上电后延时 100 ms —— 与 6.18 库对同一 SDIO 槽位（mmc1）的实测时序一致，
+	 * 该 SoC 的 mmc1 走线固定，GPIO 不随整机型号改变。
+	 *
+	 * 模组不在 Linux 主线，Wi-Fi/蓝牙 ko 与固件均外置：
+	 *   - ko：scripts/fetch-uwe5622.sh 拉取的树外驱动，工作流编译后进
+	 *         modules.tar.gz 的 extra/uwe5621/；
+	 *   - 固件：/lib/firmware/uwe5621ds/（随 rootfs，见 firmware-external/uwe5621/）。
+	 *
+	 * ★ 不要再补一个 uwe_bsp 平台节点。Goke 分支关掉了 CONFIG_WCN_PARSE_DTS，
+	 *   驱动在 marlin_init() 里自行 platform_device_register() 一个
+	 *   name="uwe_bsp" 的平台设备、按名字绑定；设备树里再写一个同名节点会让
+	 *   probe 跑两遍，产生 module_ops_register/bus_chn_init WARNING、
+	 *   sysfs duplicate filename '/class/slog_wcn' 等重复注册错误。
+	 */
+	wlan_pwrseq: mmc-pwrseq {
+		compatible = "mmc-pwrseq-simple";
+		reset-gpios = <&gpio4 3 1>;	/* 1 = GPIO_ACTIVE_LOW（本文件不用宏，理由见文件头） */
+		post-power-on-delay-ms = <100>;
 	};
 
 	/*
@@ -288,7 +326,7 @@
 		};
 
 		/*
-		 * eMMC：根文件系统在 mmcblk0p18，本项必须起来。
+		 * eMMC：大分区方案下根文件系统在 mmcblk0p5，本项必须起来。
 		 * 第二段 reg 是国科 CRU 里那 0x40 字节的 SD 时钟控制寄存器，保留原位，
 		 * 主线驱动不会去动它（时钟由 bootloader 保持上电）。
 		 */
@@ -325,6 +363,74 @@
 			 */
 			cap-mmc-highspeed;
 			disable-wp;
+		};
+
+		/*
+		 * GPIO 控制器：本机 8 路 PL061。这份自包含设备树原先一个 GPIO
+		 * 控制器都没有，而下面 SDIO 的 wlan_pwrseq 要按 phandle 操作
+		 * GPIO4_3 给无线模组上电 —— 缺了它模组永远不上电（6.18 库上
+		 * 实测过同一现象）。地址/中断取自仓库内
+		 * gk6323-cru-reference/gk6323-stock.dts（原厂反编译设备树），
+		 * 中断号与本文既有节点（uart0=49、i2c0=38、emmc=35、femac=72）
+		 * 同一 GIC 口径。
+		 */
+		gpio4: gpio@f8b24000 {
+			compatible = "arm,pl061", "arm,primecell";
+			reg = <0xf8b24000 0x1000>;
+			interrupts = <0 112 4>;
+			clocks = <&clk_24m>;
+			clock-names = "apb_pclk";
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+		};
+
+		gpio5: gpio@f8004000 {
+			compatible = "arm,pl061", "arm,primecell";
+			reg = <0xf8004000 0x1000>;
+			interrupts = <0 113 4>;
+			clocks = <&clk_24m>;
+			clock-names = "apb_pclk";
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+		};
+
+		/*
+		 * SDIO Wi-Fi（mmc1）：与上面 eMMC（mmc0）同源 dw-mshc，needs
+		 * goke 自定义 compatible 才能配上国科的时序参数。地址
+		 * 0xf9c40000、中断 86 取自 6.18 库对同一 SDIO 槽位的实测
+		 * （SoC 走线固定，不随整机型号变）。上电复位交给 wlan_pwrseq
+		 * （GPIO4_3），所以这里不写 resets，与 eMMC 同一姿态。
+		 * 起机先压 25MHz（展锐 SDIO Wi-Fi 稳定枚举频率），握手成功
+		 * 后再视走线提频。
+		 */
+		sdio: mmc@f9c40000 {
+			compatible = "goke,gk6323v100c-dw-mshc", "snps,dw-mshc";
+			reg = <0xf9c40000 0x1000>;
+			interrupts = <0 86 4>;
+			clocks = <&clk_50m>, <&clk_50m>;
+			clock-names = "biu", "ciu";
+			/*
+			 * CRG 侧 SDIO 控制器软复位：0x28c/bit4。取自 6.18 库对同一
+			 * 槽位 mmc1 的实测记录（SoC 走线固定）。本仓库 CRG 驱动对
+			 * 任意 (offset,bit) 动态注册复位号，写得上就能生效；它只复位
+			 * 控制器本体，模组上电仍由上面的 wlan_pwrseq（GPIO4_3）负责。
+			 */
+			resets = <&cru 0x28c 4>;
+			fifo-depth = <0x100>;
+			card-detect-delay = <200>;
+			bus-width = <4>;
+			max-frequency = <25000000>;
+			mmc-pwrseq = <&wlan_pwrseq>;
+			cap-sdio-irq;
+			keep-power-in-suspend;
+			non-removable;
+			no-sd;
+			no-mmc;
+			status = "okay";
 		};
 
 		/*

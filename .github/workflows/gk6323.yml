@@ -1021,6 +1021,10 @@ jobs:
           #   __symbols__ 节点（把每个 label 连同它的完整路径写进 dtb），本地按
           #   规范核算多占约 900 字节。本机 dtb 要塞进 bootcmd 只读的 16KiB 窗口，
           #   这 900 字节不值得花。
+          # ★ dtc 不做 C 预处理：$BOARD_DTS 必须自包含，不得出现 #include/宏。
+          #   #include 会被词法器当成属性名（如同 #address-cells），紧跟 '<' 即报
+          #   "…:49.1-9 syntax error"（2026-12-10 触发过一次）。dts/check-dts.py
+          #   第 6 条会提前拦住。只有走内核 make dtbs 才有 cpp 那一层。
           "$DTC" -I dts -O dtb -o "$OUT" "$BOARD_DTS"
           echo "=== 反编译回读关键项，确认编译结果与真机一致 ==="
           "$DTC" -I dtb -O dts "$OUT" > /tmp/rt.dts
@@ -1235,7 +1239,6 @@ jobs:
           if-no-files-found: error
           retention-days: 90
           path: linux_build/out/*
-
            
       - name: 生成发布说明
         env:

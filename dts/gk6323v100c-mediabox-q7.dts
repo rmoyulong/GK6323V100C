@@ -46,7 +46,18 @@
 
 /dts-v1/;
 
-#include <dt-bindings/gpio/gpio.h>
+/*
+ * ★ 本文件必须"自包含"：不得出现 #include，也不得引用任何宏，需要的常量
+ *   一律直接写字面量。
+ *
+ *   构建时由工作流用内核自带的 dtc 直接编译本文件（见 .github/workflows/
+ *   gk6323.yml 的「编译仓库自带的 GK6323V100C 设备树」一步），而 dtc **不跑
+ *   C 预处理器**：#include 会被词法器当成属性名（如同 #address-cells），
+ *   紧跟一个 '<' 立刻报
+ *       dts/gk6323v100c-mediabox-q7.dts:49.1-9 syntax error
+ *   （2026-12-10 就这么挂过一次）。走内核 Makefile 的 dtbs 目标才会先过 cpp，
+ *   本仓库是绕开它手编的，所以没这层保护。
+ */
 
 / {
 	model = "ChaoGe Z71A (GK6323V100C) ARM64";
@@ -87,7 +98,7 @@
 	 */
 	wlan_pwrseq: mmc-pwrseq {
 		compatible = "mmc-pwrseq-simple";
-		reset-gpios = <&gpio4 3 GPIO_ACTIVE_LOW>;
+		reset-gpios = <&gpio4 3 1>;	/* 1 = GPIO_ACTIVE_LOW（本文件不用宏，理由见文件头） */
 		post-power-on-delay-ms = <100>;
 	};
 
