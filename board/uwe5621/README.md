@@ -38,12 +38,30 @@
 ## 3. 与 netplan 的关系（本板特有）
 
 本板的 wlan0 地址与 AP 由 **netplan** 指定（`/etc/netplan/*.yaml` 的 `wifis:`
-段，走 NetworkManager 后端），所以：
+段，renderer 为 **systemd-networkd** —— 本板没有 NetworkManager），所以：
 
 - `load.sh` 只负责**加载驱动 + 关省电**，不碰 IP、不改路由、不动 netplan。
 - `apply-nm-profiles.sh` 是**可选**工具，只在你打算弃用 netplan、改用 nmcli
   直管 profile 时才用；两套同时管 wlan0 会互相打架。
 - `UWE_NETPLAN_MANAGED=1` 时，`verify.sh` 只做只读检查，不改任何连接配置。
+
+### 3.1 开机为什么不生效（netup 补的就是这一下）
+
+netplan **没有守护进程**。开机时它只做到"把后端配置生成到 `/run`"这一步，
+真正把 `.network` 落到接口上、把 WiFi 关联起来的是 **systemd-networkd**。
+而 Debian 默认**不启用** `systemd-networkd.service`，于是实测会看到：
+驱动、固件、蓝牙全正常，wlan0 也建好了、MAC 也已经是 netplan 里指定的值，
+但两个网卡都没有地址、wlan0 也没关联；手工 `netplan apply` 一下就全好。
+
+`uwe5621-netup.service`（oneshot，`After=uwe5621-wifi.service network.target`）
+把这一下自动化：等 wlan0 出现并稳定 → 后端没启用就补一次 `enable` →
+`netplan apply` → 等关联，没关联再有限次重试。**已经关联时秒退**，不改任何东西。
+
+只报告、不改动：
+
+```bash
+sudo bash /opt/uwe5621/netup.sh --check
+```
 
 ---
 
@@ -61,7 +79,8 @@ wifi-guard.sh             RX-stall 守卫（可选，默认禁用）
 diagnose.sh               只读体检（模块/固件/计数器/BT），报告写 /root/
 verify.sh                 冷启动验收（关联、丢包、路由、BT、计数器）
 apply-nm-profiles.sh      NetworkManager profile 治理（可选，交互式）
-systemd/                  uwe5621-wifi / -bt / -bt-retry(.timer) / -keepalive(.timer) / -wifi-guard 单元
+netup.sh                  开机把 netplan 落到实处（等 wlan0 → 补 enable 后端 → apply → 验关联；--check 只报告）
+systemd/                  uwe5621-wifi / -bt / -bt-retry(.timer) / -keepalive(.timer) / -wifi-guard / -netup 单元
 networkmanager/           99-uwe5621-bt.sh（NM dispatcher：wlan0 关联后拉起 BT）
 ```
 
@@ -78,7 +97,7 @@ networkmanager/           99-uwe5621-bt.sh（NM dispatcher：wlan0 关联后拉�
 # 2) 放固件（两个文件，见 firmware-external/uwe5621/README.txt）：
 #    /lib/firmware/uwe5621ds/wcnmodem.bin
 #    /lib/firmware/uwe5621ds/wifi_56630001_3ant.ini
-# 3) 装本套件
+# 3) 装本套件（会自动把 systemd-networkd 设为开机自启，并装 uwe5621-netup.service）
 sudo bash board/uwe5621/install.sh
 sudo nano /etc/uwe5621.conf          # 填 SSID / 网关等
 sudo reboot
@@ -98,3 +117,6 @@ sudo bash /opt/uwe5621/diagnose.sh    # 报告在 /root/uwe-diag-<时间戳>.txt
 
 仓库里另有 `board/add_wifi.sh`，是早期的手动一键装载 + 自检脚本，
 装载逻辑与本套件一致，可单独使用。两者不要同时跑。
+
+手动路径下，驱动装完后同样要 `sudo netplan apply`（或 `sudo bash /opt/uwe5621/netup.sh`）
+把配置落到接口上，否则 wlan0 只会停在未关联状态。
