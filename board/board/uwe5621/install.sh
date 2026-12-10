@@ -63,7 +63,7 @@ mkdir -p "$DEST"
 install -m 0755 "$ROOT"/load.sh "$ROOT"/bt-load.sh "$ROOT"/keepalive.sh \
     "$ROOT"/recover-wifi.sh "$ROOT"/wifi-guard.sh \
     "$ROOT"/diagnose.sh "$ROOT"/verify.sh "$ROOT"/apply-nm-profiles.sh \
-    "$ROOT"/install.sh "$DEST/"
+    "$ROOT"/netup.sh "$ROOT"/install.sh "$DEST/"
 install -m 0644 "$ROOT"/uwe5621.conf.example "$DEST/" 2>/dev/null || true
 
 echo "[5/6] 装 systemd 单元与 NM dispatcher"
@@ -73,9 +73,26 @@ install -m 0644 "$ROOT"/systemd/uwe5621-wifi.service \
     "$ROOT"/systemd/uwe5621-keepalive.service \
     "$ROOT"/systemd/uwe5621-keepalive.timer \
     "$ROOT"/systemd/uwe5621-wifi-guard.service \
+    "$ROOT"/systemd/uwe5621-netup.service \
     /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable uwe5621-wifi.service uwe5621-bt.service bluetooth.service 2>&1 | tail -3
+systemctl enable uwe5621-netup.service 2>&1 | tail -1
+
+# 网络后端：本板 netplan 的 renderer 是 systemd-networkd，而 Debian 默认**不启用**它。
+# 不启用的话，开机没人把 netplan 的配置落到接口上，症状就是
+# "每次启动都要手工 netplan apply，无线才起来"。这里补一次 enable。
+if [ -d /etc/netplan ] && command -v netplan >/dev/null 2>&1; then
+    if systemctl is-enabled systemd-networkd.service >/dev/null 2>&1; then
+        echo "  systemd-networkd.service 已是开机自启"
+    else
+        systemctl enable systemd-networkd.service >/dev/null 2>&1 \
+            && echo "  已把 systemd-networkd.service 设为开机自启（此前未启用 —— 开机不生效的主因）" \
+            || echo "  警告：enable systemd-networkd.service 失败，请手工执行"
+    fi
+else
+    echo "  未发现 /etc/netplan，跳过网络后端检查"
+fi
 systemctl enable --now uwe5621-bt-retry.timer 2>&1 | tail -2
 systemctl enable --now uwe5621-keepalive.timer 2>&1 | tail -2
 systemctl disable uwe5621-wifi-guard.service 2>/dev/null || true

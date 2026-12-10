@@ -1,0 +1,20 @@
+[Unit]
+Description=UWE5621DS late netplan apply (把开机没落地的 netplan 配置落到实处)
+Documentation=file:///opt/uwe5621/README.md
+# 网络后端启动后、驱动把 wlan0 建出来之后，再补一次 apply 并验证关联。
+# 只写 After 不写 Wants：network.target 由网络后端自己拉起，这里不强行拉它，
+# 后端若压根没启用也不会把我们卡住。
+After=uwe5621-wifi.service network.target
+Wants=uwe5621-wifi.service
+# 本板网络由 netplan 管；没装/没配置 netplan 时本单元直接跳过。
+ConditionPathExistsGlob=/etc/netplan/*.yaml
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/uwe5621/netup.sh
+TimeoutStartSec=300
+Nice=5
+
+[Install]
+WantedBy=multi-user.target
