@@ -52,6 +52,17 @@ request_firmware 找不到固件、报 marlin download timeout。
      of_match_node() 靠全零项判断表尾，缺了会沿 .rodata 越界读，踩到模块分配末尾
      之外的未映射页就在 of_match_node/platform_match 处 Oops —— 装载 sprdbt_tty 时崩。
 
+ 14. include/linux/of_gpio.h 被新内核删除（约 7.0-rc1 之后的 "Remove
+     <linux/of_gpio.h>" 系列），而驱动里 9 个文件无条件包含它：
+     在 6.18 上该头只剩 of_get_named_gpio() 一行声明，7.x 上内核连同这个符号
+     一起移除 → 编译当场 fatal error: linux/of_gpio.h: No such file or directory。
+     做法：按内核是否还提供该头自适应（__has_include）；7.x 起改用
+     include/linux/gpio/legacy.h —— gpio_request()/gpio_direction_*()/
+     gpio_to_irq()/gpio_is_valid()/gpio_free() 这些传统消费端接口的新家
+     （CONFIG_GPIOLIB_LEGACY，drivers/gpio/Kconfig 里 def_bool y 默认开）。
+     驱动真正编进 ko 的代码只用这些旧接口，of_get_named_gpio() 的调用点
+     全部落在未启用的 CONFIG_WCN_PARSE_DTS 分支，不参与编译。
+
 用法
 ----
   ./scripts/patch-uwe5621-mainline.py <源码根目录> [--check]
@@ -468,6 +479,58 @@ def main():
         '    { },\n'
         '};\n',
         'tty.c 给 mtty_match_table 补 of_match_node 终止项')
+
+    # P14: 头文件兼容 —— 新内核（约 7.x 起）已删除 include/linux/of_gpio.h
+    #   6.18 里该头只剩 of_get_named_gpio() 一行声明；到 7.0-rc1 之后的
+    #   "Remove <linux/of_gpio.h>" 系列把它连同这个符号一起移除
+    #   （drivers/gpio/gpiolib-of.c 里对模块可见的 EXPORT_SYMBOL_GPL 也没了）。
+    #   驱动里 9 个文件顶部无条件包含它，在新内核上直接
+    #     fatal error: linux/of_gpio.h: No such file or directory
+    #   编译当场中断（第一个撞上的是 BSP/platform/wcn_boot.c:22）。
+    #
+    #   本驱动真正编进 ko 的代码只用传统消费端接口：gpio_request() /
+    #   gpio_direction_input() / gpio_direction_output() / gpio_to_irq() /
+    #   gpio_is_valid() / gpio_free()。这些在新内核归
+    #   include/linux/gpio/legacy.h（由 CONFIG_GPIOLIB_LEGACY 提供，
+    #   drivers/gpio/Kconfig 里是 `def_bool y`，默认开）；而 of_get_named_gpio()
+    #   的调用点全部落在未启用的 CONFIG_WCN_PARSE_DTS 分支
+    #   （Goke + GK6323AB 分支不定义该宏），不参与编译。
+    #
+    #   做法：按内核是否还提供该头自适应，老内核照旧、新内核换 legacy.h，
+    #   同一份源码在 6.18 与 7.x 两个内核树上都能编。
+    OF_GPIO_OLD = '#include <linux/of_gpio.h>\n'
+    OF_GPIO_NEW = (
+        '/* [mainline-7.x] include/linux/of_gpio.h 已从内核移除（其中仅剩的\n'
+        ' * of_get_named_gpio() 也一并删除）。按内核是否还提供该头自适应：\n'
+        ' *   - 6.18 及更早：头文件还在，照旧包含；\n'
+        ' *   - 7.x 起：换用 include/linux/gpio/legacy.h —— 传统 gpio_request()/\n'
+        ' *     gpio_direction_input()/gpio_direction_output()/gpio_to_irq()/\n'
+        ' *     gpio_is_valid()/gpio_free() 的新家，由 CONFIG_GPIOLIB_LEGACY 提供\n'
+        ' *     （drivers/gpio/Kconfig 里 def_bool y，默认开）。本驱动编进 ko 的\n'
+        ' *     代码只用这些旧接口，of_get_named_gpio() 的调用点都在未启用的\n'
+        ' *     CONFIG_WCN_PARSE_DTS 分支。 */\n'
+        '#if defined(__has_include)\n'
+        '#  if __has_include(<linux/of_gpio.h>)\n'
+        '#    include <linux/of_gpio.h>\n'
+        '#  else\n'
+        '#    include <linux/gpio/legacy.h>\n'
+        '#    include <linux/of.h>\n'
+        '#  endif\n'
+        '#else\n'
+        '#  include <linux/of_gpio.h>\n'
+        '#endif\n'
+    )
+    for _rel in ('BSP/boot/wcn_integrate.h',
+                 'BSP/boot/wcn_integrate_dev.c',
+                 'BSP/platform/gnss/gnss_pmnotify_ctl.c',
+                 'BSP/platform/mem_pd_mgr.c',
+                 'BSP/platform/wcn_boot.c',
+                 'BSP/sdio/sdiohal_ctl.c',
+                 'BSP/sdio/sdiohal_main.c',
+                 'BSP/sleep/slp_mgr.c',
+                 'BT/tty-sdio/rfkill.c'):
+        patch(_rel, OF_GPIO_OLD, OF_GPIO_NEW,
+              'of_gpio.h 兼容包含（新内核改用 gpio/legacy.h）')
 
     print('OK' if ok else 'PARTIAL/FAIL')
     return 0 if ok else 1
