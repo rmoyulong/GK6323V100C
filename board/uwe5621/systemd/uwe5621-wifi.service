@@ -1,0 +1,15 @@
+[Unit]
+Description=UWE5621DS WiFi bring-up (modprobe Goke-branch modules)
+DefaultDependencies=no
+After=systemd-modules-load.service
+Before=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/uwe5621/load.sh
+TimeoutStartSec=180
+
+[Install]
+WantedBy=multi-user.target
