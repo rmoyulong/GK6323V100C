@@ -40,13 +40,3 @@ UWE_FALLBACK_UUID=""
 
 # 可选：RX-stall 守卫（会卸载模块，默认关；dmesg 出现 "RX no progress" 再开）
 UWE_ENABLE_GUARD="0"
-
-# —— 开机"把 netplan 落到实处"补位器（uwe5621-netup.service / netup.sh）——
-# 见 README 第 3.1 节：netplan 自己没守护进程，开机只有生成那半截，
-# 应用那半截要靠 systemd-networkd；而 Debian 默认不启用它。
-UWE_NETUP_WAIT_S="60"          # 等 wlan0 出现的最长秒数
-UWE_NETUP_SETTLE_S="5"         # 接口出现后，再等驱动稳住
-UWE_NETUP_LINK_WAIT_S="45"     # 每次 apply 后等关联的最长秒数
-UWE_NETUP_RETRY="2"            # 未关联时的额外重试次数
-UWE_NETUP_ENABLE_NETWORKD="1"  # 后端没启用时是否自动补一次 enable（1=补）
-UWE_NETUP_APPLY_TIMEOUT="90"   # netplan apply 自身的超时

@@ -1231,6 +1231,7 @@ jobs:
           echo "内核 release: $KREL"
           echo "=== 产物列表 ==="
           ls -lh
+          
       - name: 上传构建产物
         uses: actions/upload-artifact@v4
         with:
@@ -1238,6 +1239,7 @@ jobs:
           if-no-files-found: error
           retention-days: 90
           path: linux_build/out/*
+
            
       - name: 生成发布说明
         env:

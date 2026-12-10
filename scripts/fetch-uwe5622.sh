@@ -118,7 +118,7 @@ done
 # ---------------------------------------------------------------------------
 # 3. 打 mainline 6.18 适配补丁（见 README.uwe5621ds.md §5）
 # ---------------------------------------------------------------------------
-step "3/4 打 mainline 适配补丁（6.18 / 7.x）"
+step "3/4 打 mainline 6.18 适配补丁"
 PATCHER="$ROOT/scripts/patch-uwe5621-mainline.py"
 if [[ -f "$PATCHER" ]]; then
     if [[ $CHECK -eq 1 ]]; then
