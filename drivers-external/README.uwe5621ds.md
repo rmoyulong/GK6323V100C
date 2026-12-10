@@ -88,13 +88,15 @@
 > 备用位置：把两个固件放进 `firmware-external/uwe5621/`，构建后随 rootfs 分发到
 > `/lib/firmware/uwe5621ds/`。
 
-## 5. mainline 6.18 适配补丁（13 组）
+## 5. mainline 适配补丁（15 组）
 
 CoreELEC 源同时面向 Amlogic 5.15 定制内核与 Android common16-6.12，其 Makefile
-默认打开若干「给 5.15 vendor backport」的开关；本项目跑 mainline 6.18.y，必须抹平。
+默认打开若干「给 5.15 vendor backport」的开关；本项目跑 mainline 6.18.y（6.18 库）
+与 7.x（7.4 库），这些开关必须抹平。
 另外 Goke + GK6323AB 分支引用了两个原厂私有符号，主线无实现；且源的固件路径写死
 `/lib/firmware/unisoc/`，与本项目 rootfs 约定不符。以上五组（5.1~5.5）之外，
-6.18 相对 5.15 又有多处变化（5.6~5.13），CoreELEC 源未覆盖。十三组均由
+6.18 相对 5.15 又有多处变化（5.6~5.13）；5.14、5.15 是 7.x 相对 6.18 的变化
+（内核先后删掉了 `include/linux/of_gpio.h` 与 `strncpy()`）。十五组均由
 `scripts/patch-uwe5621-mainline.py` 就地修改（幂等）。
 
 ### 5.1 去掉 `-DWCN_FILLDIR_RETURNS_INT`（`BSP/Makefile`）
@@ -249,6 +251,43 @@ Goke + GK6323AB 分支引用了两个原厂内核才有的符号，mainline 无�
 - **配套**：`board/add_wifi.sh` 的 `is_loaded()` 只认 `/proc/modules` 里状态为
   `Live` 的模块——初始化崩溃的模块会以 `Loading` 态残留，否则会被误判成"已加载"
   而静默跳过，蓝牙一直起不来却看不到提示；失败诊断里也新增了这条专属判断。
+
+### 5.14 新内核删除了 `include/linux/of_gpio.h`（9 个文件自适应）
+
+- **现象**：编译当场中断：`BSP/platform/wcn_boot.c:22:10: fatal error:
+  linux/of_gpio.h: No such file or directory`（第一个撞上的是它）。
+- **根因**：约 7.0-rc1 之后上游的 "Remove `<linux/of_gpio.h>`" 系列把该头连同
+  其中仅剩的 `of_get_named_gpio()` 一并移除。6.18 上该头还在（只剩那一行声明），
+  所以同一份驱动在 6.18 编得过，问题到 7.x 才暴露。
+- **修法**：按内核是否还提供该头自适应（`__has_include`）——老内核照旧包含；
+  新内核改用 `include/linux/gpio/legacy.h`，即传统 `gpio_request()`/
+  `gpio_direction_input()`/`gpio_direction_output()`/`gpio_to_irq()`/
+  `gpio_is_valid()`/`gpio_free()` 的新家（由 `CONFIG_GPIOLIB_LEGACY` 提供，
+  `drivers/gpio/Kconfig` 里 `def_bool y`，默认开）。
+- **不参与编译的部分**：`of_get_named_gpio()` 的调用点全部落在未启用的
+  `CONFIG_WCN_PARSE_DTS` 分支（Goke + GK6323AB 不定义该宏）。
+- 涉及文件：`BSP/boot/wcn_integrate.h`、`BSP/boot/wcn_integrate_dev.c`、
+  `BSP/platform/gnss/gnss_pmnotify_ctl.c`、`BSP/platform/mem_pd_mgr.c`、
+  `BSP/platform/wcn_boot.c`、`BSP/sdio/sdiohal_ctl.c`、`BSP/sdio/sdiohal_main.c`、
+  `BSP/sleep/slp_mgr.c`、`BT/tty-sdio/rfkill.c`。
+
+### 5.15 新内核移除了 `strncpy()`（全树自适应）
+
+- **现象**：编译当场中断：`BSP/platform/wcn_dump.c:473:9: error: implicit
+  declaration of function 'strncpy' [-Werror=implicit-function-declaration]`。
+- **根因**：Linux 7.2（2026-06-20 合并，commit `1a3746ccbb0a`）在历时六年、
+  360+ 补丁的清理之后，把 `strncpy()` 连同各架构专属实现一起从内核删除，
+  `include/linux/string.h` 里已无该声明。驱动仍在调用它，就成了「隐式声明」；
+  构建系统把 `-Wimplicit-function-declaration` 当错误，编译当场中断。
+- **修法**：**不做逐点替换**。官方替代 `strscpy()`/`strscpy_pad()` 与 `strncpy()`
+  的边界语义并不等价（源串过长时 `strscpy` 只写 `count-1` 字节并保证 NUL，
+  而 `strncpy` 写满 `count` 字节且不终止），逐点替换必须逐个核对用法、风险高。
+  改为按内核版本自适应：7.2 起在文件最前面补一个与旧内核 `lib/string.c` 逐字一致的
+  `static inline strncpy()`（语义零变化），7.1 及更早仍用内核自带的（不定义，
+  避免重复声明）。脚本自动扫描整棵源码树（`BSP/` + `WIFI/` + `BT/`），凡出现
+  独立 `strncpy(` 调用的 `.c`/`.h` 都补，插入点取该文件第一条 `#include` 之前。
+- **为什么可以放心**：补进去的实现与 6.18 上内核自带的那份逐字一致，两个内核树
+  行为完全相同；等驱动上游跟进 `strscpy()` 后删掉本段即可。
 
 ## 6. 模块加载时序
 

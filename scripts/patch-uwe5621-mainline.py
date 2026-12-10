@@ -70,6 +70,7 @@ request_firmware 找不到固件、报 marlin download timeout。
 退出码 0 = 全部就位（含「已是目标态」），1 = 有未匹配项需人工核对。
 """
 import os
+import re
 import sys
 
 
@@ -531,6 +532,98 @@ def main():
                  'BT/tty-sdio/rfkill.c'):
         patch(_rel, OF_GPIO_OLD, OF_GPIO_NEW,
               'of_gpio.h 兼容包含（新内核改用 gpio/legacy.h）')
+
+    # P15: strncpy() 被内核 7.2 移除 —— 全树自适应补丁
+    #   Linux 7.2（2026-06-20 合并，commit 1a3746ccbb0a）在历时六年、360+ 补丁
+    #   之后彻底删除了 strncpy()：include/linux/string.h 里不再有声明，各架构
+    #   专属实现也一并移除。驱动里若还在调 strncpy()，在 7.2+ 上就成了
+    #   「隐式声明」，而构建系统把 implicit-function-declaration 当错误，
+    #   编译当场中断：
+    #     platform/wcn_dump.c:473:9: error: implicit declaration of function
+    #     'strncpy' [-Werror=implicit-function-declaration]
+    #   （第一个撞上的是 BSP/platform/wcn_dump.c:473 的
+    #    `strncpy(head->version, WCN_DUMP_VERSION_NAME, ...)`。）
+    #
+    #   官方替代是 strscpy()/strscpy_pad()，但两者与 strncpy() 的边界语义并不
+    #   等价（源串过长时 strscpy 只写 count-1 字节并保证 NUL，而 strncpy 写满
+    #   count 字节且不终止），逐点替换必须逐个核对用法、风险高。这里改用零语义
+    #   变化的做法：按内核版本自适应，7.2 起在文件里补一个与旧内核 lib/string.c
+    #   实现逐字一致的 static inline strncpy()，7.1 及更早仍用内核自带的
+    #   （不定义，避免重复声明）。
+    #
+    #   扫描整棵源码树（BSP/ + WIFI/ + BT/），凡出现 strncpy( 调用的 .c/.h 都补；
+    #   插入点取该文件第一条 #include 之前，确保任何调用点都在定义之后。
+    STRNCPY_MARK = '[mainline-7.2]'
+    STRNCPY_BLOCK = (
+        '/* [mainline-7.2] Linux 7.2 起内核彻底移除了 strncpy()（历时六年、\n'
+        ' * 360+ 补丁的收尾，见 commit 1a3746ccbb0a），include/linux/string.h\n'
+        ' * 里已无该声明，本文件里的 strncpy() 调用会变成「隐式声明」，而构建\n'
+        ' * 系统把 -Wimplicit-function-declaration 当错误，编译当场中断。\n'
+        ' * 这里按内核版本自适应：7.2 起补一个与旧内核 lib/string.c 逐字一致的\n'
+        ' * 本地实现（语义零变化），7.1 及更早仍用内核自带的。\n'
+        ' * 官方推荐的新接口是 strscpy()/strscpy_pad()；驱动上游跟进后可删本段。 */\n'
+        '#include <linux/version.h>\n'
+        '#include <linux/types.h>\n'
+        '#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)\n'
+        'static inline char *strncpy(char *dest, const char *src, size_t count)\n'
+        '{\n'
+        '\tchar *tmp = dest;\n'
+        '\n'
+        '\twhile (count) {\n'
+        '\t\tif ((*tmp = *src) != 0)\n'
+        '\t\t\tsrc++;\n'
+        '\t\ttmp++;\n'
+        '\t\tcount--;\n'
+        '\t}\n'
+        '\treturn dest;\n'
+        '}\n'
+        '#endif\n'
+        '\n'
+    )
+    # 只认「独立的 strncpy(」：前面的 \w 与 . 用后顾断言排除，
+    # 免得连带匹配 xxx_strncpy( 或 obj.strncpy(。
+    _sc_call = re.compile(r'(?<![\w.])strncpy\s*\(')
+    _sc_inc = re.compile(r'^[ \t]*#[ \t]*include\b', re.M)
+    _sc_todo = _sc_done = 0
+    for _dp, _dns, _fns in os.walk(root):
+        _dns[:] = [d for d in _dns if d != '.git']
+        for _fn in sorted(_fns):
+            if not _fn.endswith(('.c', '.h')):
+                continue
+            _p = os.path.join(_dp, _fn)
+            _rel = os.path.relpath(_p, root).replace(os.sep, '/')
+            # BT/tools/ 是主机端 btsuite 测试工具源码（不参与内核模块编译，
+            # 里面也有 strncpy），不注入，免得给 host 编译引入 <linux/*.h>。
+            if _rel.startswith('BT/tools/'):
+                continue
+            try:
+                _s = open(_p, encoding='utf-8', errors='surrogateescape').read()
+            except OSError:
+                print(f'  ! 读不了 {_rel}（strncpy 兼容层）')
+                ok = False
+                continue
+            if STRNCPY_MARK in _s:
+                _sc_done += 1
+                continue
+            _n = len(_sc_call.findall(_s))
+            if not _n:
+                continue
+            _sc_todo += 1
+            if check:
+                print(f'  > 将补 strncpy 兼容层（{_n} 处调用）：{_rel}')
+                continue
+            _m = _sc_inc.search(_s)
+            _at = _m.start() if _m else 0
+            with open(_p, 'w', encoding='utf-8',
+                      errors='surrogateescape') as _f:
+                _f.write(_s[:_at] + STRNCPY_BLOCK + _s[_at:])
+            print(f'  + 已补 strncpy 兼容层（{_n} 处调用）：{_rel}')
+    if _sc_todo == 0:
+        if _sc_done:
+            print(f'  = 已是目标态（幂等跳过）：strncpy 兼容层'
+                  f'（{_sc_done} 个文件）')
+        else:
+            print('  = 全树未见 strncpy( 调用（上游可能已改用 strscpy）')
 
     print('OK' if ok else 'PARTIAL/FAIL')
     return 0 if ok else 1
