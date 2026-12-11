@@ -1,16 +1,54 @@
-From 7dc6fa0b759b7fbe6f4996fb3edea06f6020da43 Mon Sep 17 00:00:00 2001
-From: t <t@t>
-Date: Sat, 21 Nov 2026 21:25:00 +0800
+From 6a0e10884248233db97a568f38009bef0907a14b Mon Sep 17 00:00:00 2001
+From: rmoyulong <rmoyulong@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 18:30:00 +0800
 Subject: [PATCH] clk: hisilicon: add GK6323V100C CRG clock and reset driver
 
+Bring up the clock and reset generation block of the Goke GK6323V100C STB
+SoC. The part is Hi3798MV200 compatible, so the driver lives with the other
+HiSilicon STB CRG drivers and keeps the register offsets and bit positions
+of the Hi3798MV310 BSP, which shares this block.
+
+It is a platform_driver registered from subsys_initcall, so the clock gates
+are enabled and the peripheral resets released before the device_initcall
+consumers (femac, ehci/ohci, i2c, mmc) probe. The gates are opened with a
+read-modify-write that leaves unrelated bits alone, so nothing U-Boot has
+already brought up is disturbed. The reset controller follows the HiSilicon
+encoding (id = offset << 16 | bit, assert sets, deassert clears) and the
+dts cells are decoded by the of_xlate callback.
+
+The SDIO2 gate (PERI_CRG163 at 0x28c) is programmed explicitly: it feeds the
+on-board SDIO Wi-Fi/BT slot and U-Boot leaves it off, so the mmc controller
+owning that slot reads a zero version register and never probes unless
+Linux opens the gate and releases the reset itself.
+
+Signed-off-by: rmoyulong <rmoyulong@users.noreply.github.com>
 ---
+ drivers/clk/hisilicon/Kconfig           |   7 +
+ drivers/clk/hisilicon/Makefile          |   1 +
  drivers/clk/hisilicon/crg-gk6323v100c.c | 282 ++++++++++++++++++++++++
- 1 file changed, 282 insertions(+)
+ 3 files changed, 290 insertions(+)
  create mode 100644 drivers/clk/hisilicon/crg-gk6323v100c.c
 
-diff --git a/drivers/clk/hisilicon/crg-gk6323v100c.c b/drivers/clk/hisilicon/crg-gk6323v100c.c
-new file mode 100644
-index 0000000..3cc8e6b
+--- a/drivers/clk/hisilicon/Kconfig
++++ b/drivers/clk/hisilicon/Kconfig
+@@ -124,3 +124,10 @@ config COMMON_CLK_HI3716CV200
+ 	  on it (the oscillator and the named SDIO, NAND and I2C bus rates): a
+ 	  consumer that divides its parent reads 0 Hz without one and refuses to
+ 	  probe.
++
++config COMMON_CLK_GK6323V100C
++	tristate "Goke GK6323V100C CRG clock and reset driver"
++	depends on ARCH_HISI || COMPILE_TEST
++	default ARCH_HISI
++	help
++	  Clock gating and reset controller for Goke GK6323V100C SoC.
+--- a/drivers/clk/hisilicon/Makefile
++++ b/drivers/clk/hisilicon/Makefile
+@@ -21,3 +21,4 @@ obj-$(CONFIG_RESET_HISI)	+= reset.o
+ obj-$(CONFIG_STUB_CLK_HI6220)	+= clk-hi6220-stub.o
+ obj-$(CONFIG_STUB_CLK_HI3660)	+= clk-hi3660-stub.o
+ obj-$(CONFIG_COMMON_CLK_HI3716CV200)	+= crg-hi3716cv200.o
++obj-$(CONFIG_COMMON_CLK_GK6323V100C)	+= crg-gk6323v100c.o
 --- /dev/null
 +++ b/drivers/clk/hisilicon/crg-gk6323v100c.c
 @@ -0,0 +1,282 @@
@@ -296,6 +334,3 @@ index 0000000..3cc8e6b
 +MODULE_LICENSE("GPL v2");
 +MODULE_AUTHOR("GK6323 Mainline Port");
 +MODULE_DESCRIPTION("GK6323V100C CRG Clock and Reset Driver");
--- 
-2.34.1
-
