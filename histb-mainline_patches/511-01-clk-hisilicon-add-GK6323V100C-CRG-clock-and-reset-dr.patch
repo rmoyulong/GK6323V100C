@@ -1,6 +1,6 @@
 From 6a0e10884248233db97a568f38009bef0907a14b Mon Sep 17 00:00:00 2001
 From: rmoyulong <rmoyulong@users.noreply.github.com>
-Date: Fri, 11 Dec 2026 18:30:00 +0800
+Date: Fri, 11 Dec 2026 22:40:00 +0800
 Subject: [PATCH] clk: hisilicon: add GK6323V100C CRG clock and reset driver
 
 Bring up the clock and reset generation block of the Goke GK6323V100C STB
@@ -16,12 +16,21 @@ already brought up is disturbed. The reset controller follows the HiSilicon
 encoding (id = offset << 16 | bit, assert sets, deassert clears) and the
 dts cells are decoded by the of_xlate callback.
 
+The SDIO2 controller (the on-board UWE5621DS WiFi/BT mmc1 at 0xf9c40000)
+needs its functional clock from PERI_CRG163 (0x28c), a combined divider, enable
+and reset register. It is programmed with the Hi3798MV310 BSP read-modify-write
+sequence (mask 0x77703, value 0x32103 for 50 MHz), identical to SDIO0 used by
+the working eMMC. The mmc1 node binds to the generic snps,dw-mshc driver, which
+never parses the dts resets property, so the same probe also pulses and releases
+the controller reset bit 4; without it the register reads back 0x32113 (bit 4
+still asserted) and the controller version reads 0x0000.
+
 Signed-off-by: rmoyulong <rmoyulong@users.noreply.github.com>
 ---
  drivers/clk/hisilicon/Kconfig           |   7 +
  drivers/clk/hisilicon/Makefile          |   1 +
- drivers/clk/hisilicon/crg-gk6323v100c.c | 262 ++++++++++++++++++++++++
- 3 files changed, 270 insertions(+)
+ drivers/clk/hisilicon/crg-gk6323v100c.c | 312 ++++++++++++++++++++++++++++++++
+ 3 files changed, 320 insertions(+)
  create mode 100644 drivers/clk/hisilicon/crg-gk6323v100c.c
 
 --- a/drivers/clk/hisilicon/Kconfig
@@ -46,7 +55,7 @@ Signed-off-by: rmoyulong <rmoyulong@users.noreply.github.com>
 +obj-$(CONFIG_COMMON_CLK_GK6323V100C)	+= crg-gk6323v100c.o
 --- /dev/null
 +++ b/drivers/clk/hisilicon/crg-gk6323v100c.c
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,312 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * 国科微 GK6323V100C —— CRG 门控 + 复位控制器
@@ -199,6 +208,51 @@ Signed-off-by: rmoyulong <rmoyulong@users.noreply.github.com>
 +	.status   = gk_reset_status,
 +};
 +
++/*
++ * SDIO2（板载 UWE5621DS 无线挂的 mmc1 @0xf9c40000）功能时钟 + 控制器复位。
++ * 0x28c(PERI_CRG163) 是"分频码 + 多路使能 + 软复位"复合寄存器，严格按
++ * 海思 hi3798mv310 BSP 的 PERI_CRG163_SDIO2 表项做读改写：
++ * mask=0x77703 覆盖分频/相位/使能共 11 位，value=0x32103 为 50MHz 分频码
++ * + BIU/CIU/AHB 使能，与本机正常工作的 eMMC(SDIO0) 完全同值。
++ *
++ * bit4 是 SDIO 控制器软复位位（写 1 = 按住复位，写 0 = 释放），冷启动后
++ * 默认为 1。真机日志（第二格）开钟后读回 0x32113：bit4 仍为 1，控制器
++ * 一直被按在复位态，mmc1 Version ID 读 0x0000。dts 虽然给 mmc1 写了
++ * resets = <&cru 0x28c 4>，但该节点 compatible = "snps,dw-mshc" 绑定的
++ * 是主线通用 dw_mmc-pltfm 驱动，它只取 biu/ciu 两个时钟、不解析 resets，
++ * 那条复位属性没有消费者。故由本驱动在开钟后自己做一次标准上电序列：
++ * 先保持复位写钟 -> 等钟稳定 -> assert(bit4=1) -> deassert(bit4=0)。
++ * 模组本身上电仍由 wlan_pwrseq(GPIO4_3) 负责。
++ */
++#define GK_SDIO2_CLK_OFF	0x28c
++#define GK_SDIO2_CLK_MASK	0x77703u
++#define GK_SDIO2_CLK_VALUE	0x32103u
++#define GK_SDIO2_RST_BIT	BIT(4)
++
++static void gk_crg_init_sdio2(void __iomem *base)
++{
++	u32 v;
++
++	/* 1) 时钟在复位态下配置：mask 不含 bit4，读改写保留复位位 */
++	v = readl_relaxed(base + GK_SDIO2_CLK_OFF);
++	v &= ~GK_SDIO2_CLK_MASK;
++	v |= GK_SDIO2_CLK_VALUE;
++	writel_relaxed(v, base + GK_SDIO2_CLK_OFF);
++	readl_relaxed(base + GK_SDIO2_CLK_OFF); /* 屏障，保证写生效 */
++	udelay(20);                            /* 等功能钟稳定 */
++
++	/* 2) 标准复位脉冲：先 assert 再 deassert，兼容热重启时的任意初值 */
++	v = readl_relaxed(base + GK_SDIO2_CLK_OFF);
++	writel_relaxed(v | GK_SDIO2_RST_BIT, base + GK_SDIO2_CLK_OFF);
++	readl_relaxed(base + GK_SDIO2_CLK_OFF);
++	udelay(10);
++
++	v = readl_relaxed(base + GK_SDIO2_CLK_OFF);
++	writel_relaxed(v & ~GK_SDIO2_RST_BIT, base + GK_SDIO2_CLK_OFF);
++	readl_relaxed(base + GK_SDIO2_CLK_OFF); /* 屏障，保证复位释放生效 */
++	udelay(100);                            /* 控制器释放复位后稳定 */
++}
++
 +static int gk_crg_probe(struct platform_device *pdev)
 +{
 +	struct device *dev = &pdev->dev;
@@ -227,6 +281,9 @@ Signed-off-by: rmoyulong <rmoyulong@users.noreply.github.com>
 +		val = readl_relaxed(priv->base + g->off);
 +		writel_relaxed(val | BIT(g->bit), priv->base + g->off);
 +	}
++	/* SDIO2 复合时钟 + 控制器复位释放：板载无线 mmc1（snps,dw-mshc
++	 * 通用驱动不消费 dts 的 resets，由本驱动按原厂序列完成） */
++	gk_crg_init_sdio2(priv->base);
 +	spin_unlock_irqrestore(&priv->lock, flags);
 +
 +	/* 2) 再 deassert 软复位：USB PHY 复位需时钟稳定后延时 */
@@ -257,6 +314,8 @@ Signed-off-by: rmoyulong <rmoyulong@users.noreply.github.com>
 +		pos += snprintf(log + pos, sizeof(log) - pos,
 +				"%s%s", i ? "," : "", gk_clocks[i].name);
 +	pr_info("gk6323v100c-crg f8a22000: clk [%s]\n", log);
++	pr_info("gk6323v100c-crg f8a22000: sdio2_clk crg+0x28c=0x%x\n",
++		readl_relaxed(priv->base + GK_SDIO2_CLK_OFF));
 +
 +	pos = 0;
 +	for (i = 0; i < ARRAY_SIZE(gk_resets); i++)
