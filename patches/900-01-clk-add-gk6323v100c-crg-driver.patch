@@ -4,8 +4,8 @@ Date: Sat, 21 Nov 2026 21:25:00 +0800
 Subject: [PATCH] clk: hisilicon: add GK6323V100C CRG clock and reset driver
 
 ---
- drivers/clk/hisilicon/crg-gk6323v100c.c | 234 ++++++++++++++++++++++++
- 1 file changed, 234 insertions(+)
+ drivers/clk/hisilicon/crg-gk6323v100c.c | 282 ++++++++++++++++++++++++
+ 1 file changed, 282 insertions(+)
  create mode 100644 drivers/clk/hisilicon/crg-gk6323v100c.c
 
 diff --git a/drivers/clk/hisilicon/crg-gk6323v100c.c b/drivers/clk/hisilicon/crg-gk6323v100c.c
@@ -13,7 +13,7 @@ new file mode 100644
 index 0000000..3cc8e6b
 --- /dev/null
 +++ b/drivers/clk/hisilicon/crg-gk6323v100c.c
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,282 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * GK6323V100C CRG Clock & Reset Driver
@@ -75,6 +75,50 @@ index 0000000..3cc8e6b
 +	{ 0x118, 0, "aiao"},
 +	{ 0x388, 0, "fephy"},
 +};
++
++/*
++ * SDIO2 (PERI_CRG163 @0x28c) feeds the on-board UWE5621DS Wi-Fi/BT slot's
++ * DesignWare MMC controller at 0xf9c40000 (mmc1). Unlike eMMC/USB/FEMAC,
++ * U-Boot never initialises this controller, so clk_ignore_unused cannot keep
++ * it running: the CIU functional clock gate and divider are left unprogrammed
++ * and dw_mshc reads Version ID 0x0000 with every command timing out.
++ *
++ * Program it the same way the vendor HiSilicon CRG driver does. Enable word
++ * 0x32103 with mask 0x77703:
++ *   bit 17 = SDIO clock gate enable
++ *   bit 1  = CIU clock enable
++ *   bit 0  = BIU/AHB clock enable
++ *   bits[10:8] = divider select, code 1 = 50 MHz (dw_mshc divides further to
++ *                400 kHz for enumeration)
++ * bit 4 is the active-high reset, also referenced from DT as
++ * resets = <&cru 0x28c 4>; preserved by the mask and pulsed explicitly here.
++ */
++#define GK_CRG_SDIO2_REG		0x28c
++#define GK_CRG_SDIO2_ENABLE	0x32103
++#define GK_CRG_SDIO2_MASK	0x77703
++#define GK_CRG_SDIO2_RST_BIT	4
++
++static void gk_crg_init_sdio2(void __iomem *base)
++{
++	u32 val;
++
++	/* Hold SDIO2 in reset while programming the gate and divider. */
++	val = readl(base + GK_CRG_SDIO2_REG);
++	val |= BIT(GK_CRG_SDIO2_RST_BIT);
++	writel(val, base + GK_CRG_SDIO2_REG);
++
++	val = readl(base + GK_CRG_SDIO2_REG);
++	val &= ~GK_CRG_SDIO2_MASK;
++	val |= GK_CRG_SDIO2_ENABLE;
++	writel(val, base + GK_CRG_SDIO2_REG);
++	mdelay(2);
++
++	/* Release reset and let the controller settle before dw_mshc probes. */
++	val = readl(base + GK_CRG_SDIO2_REG);
++	val &= ~BIT(GK_CRG_SDIO2_RST_BIT);
++	writel(val, base + GK_CRG_SDIO2_REG);
++	mdelay(2);
++}
 +
 +/* Initial resets: active high (1=assert reset, 0=release reset) */
 +static const struct gk_crg_reset init_resets[] = {
@@ -199,6 +243,10 @@ index 0000000..3cc8e6b
 +		writel(val, base + init_resets[i].offset);
 +	}
 +	mdelay(50);
++
++	/* Bring up the SDIO2/UWE5621DS Wi-Fi/BT controller clock (0x28c),
++	 * which U-Boot leaves unprogrammed. Must run before dw_mshc mmc1 probes. */
++	gk_crg_init_sdio2(base);
 +
 +	/* Register reset controller */
 +	priv->rcdev.owner = THIS_MODULE;
