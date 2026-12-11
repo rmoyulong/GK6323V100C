@@ -228,8 +228,19 @@ jobs:
         run: |
           export GIT_TERMINAL_PROMPT=0
           chmod +x scripts/fetch-uwe5622.sh
+          # 拉取/打补丁任一步失败都会被这里容错吞掉（无线是可选件，不影响内核
+          # 本体构建）。「补丁到底有没有落盘」由下一步单独硬校验，不会静默漏掉。
           ./scripts/fetch-uwe5622.sh \
-            || echo "拉取失败，跳过树外无线驱动（不影响内核本体构建）"
+            || echo "树外无线驱动步骤未成功（见上），继续构建内核本体"
+
+      - name: 校验树外无线驱动已适配 mainline（防补丁静默失效）
+        run: |
+          set -euo pipefail
+          chmod +x scripts/verify-uwe5621-adaptation.sh
+          # 驱动没拉到时本步自动放行；拉到了却没适配到位则当场失败。
+          # 目的是不让「of_gpio.h / strncpy / umh / cfg80211 等适配补丁没打上」
+          # 拖到编译期才以 platform/wcn_boot.c:22 的一句 fatal error 暴露出来。
+          ./scripts/verify-uwe5621-adaptation.sh
 
       - name: 给内核树打 UWE5621DS 蓝牙 init 补丁
         run: |
@@ -1232,7 +1243,6 @@ jobs:
           echo "内核 release: $KREL"
           echo "=== 产物列表 ==="
           ls -lh
-          
       - name: 上传构建产物
         uses: actions/upload-artifact@v4
         with:
@@ -1240,7 +1250,6 @@ jobs:
           if-no-files-found: error
           retention-days: 90
           path: linux_build/out/*
-
            
       - name: 生成发布说明
         env:

@@ -23,7 +23,8 @@
 #   分支固定 linux-5.15。远端默认分支（HEAD）就是它，本仓补丁按它的源码写；
 #   master 是更早一代（固件名 / cfg80211 开关 / unisoc 路径都不同），不要拿它。
 #
-# 本脚本只做三件事：拉取源码 -> 打 mainline 适配补丁 -> 打印固件与加载指引。
+# 本脚本做四件事：拉取源码 -> 打 mainline 适配补丁 -> 校验适配已落盘
+# -> 打印固件与加载指引。
 # 不做交叉编译；编译由 scripts/build-kernel.sh 或 CI 负责（见 README.uwe5621ds.md）。
 set -Eeuo pipefail
 
@@ -65,7 +66,7 @@ step() { printf '\n== %s\n' "$*"; }
 # ---------------------------------------------------------------------------
 # 1. 拉取驱动
 # ---------------------------------------------------------------------------
-step "1/4 拉取驱动：$UWE5622_REPO ($UWE5622_REF) -> $DEST"
+step "1/5 拉取驱动：$UWE5622_REPO ($UWE5622_REF) -> $DEST"
 
 if [[ $CHECK -eq 0 ]]; then
     command -v git >/dev/null || { echo "缺少 git，请先安装" >&2; exit 1; }
@@ -101,7 +102,7 @@ fi
 # ---------------------------------------------------------------------------
 # 2. 结构自检（CoreELEC 布局：BSP/ + WIFI/ + BT/tty-sdio/）
 # ---------------------------------------------------------------------------
-step "2/4 校验目录结构"
+step "2/5 校验目录结构"
 for sub in BSP WIFI; do
     if [[ -d "$DEST/$sub" ]]; then
         say "  找到 $sub/"
@@ -118,22 +119,43 @@ done
 # ---------------------------------------------------------------------------
 # 3. 打 mainline 6.18 适配补丁（见 README.uwe5621ds.md §5）
 # ---------------------------------------------------------------------------
-step "3/4 打 mainline 6.18 适配补丁"
+step "3/5 打 mainline 适配补丁（6.18 / 7.x）"
+# 补丁缺失/未匹配一律硬失败：以前这里只 warn，脚本带着「未适配的源码」继续
+# 往下走，编译期才在 platform/wcn_boot.c:22 甩出
+#   fatal error: linux/of_gpio.h: No such file or directory
+# 看起来像内核头文件的问题，实际是补丁根本没跑。宁可在这一步就说清楚。
 PATCHER="$ROOT/scripts/patch-uwe5621-mainline.py"
-if [[ -f "$PATCHER" ]]; then
-    if [[ $CHECK -eq 1 ]]; then
-        python3 "$PATCHER" "$DEST" --check || warn "存在未匹配项，见上（上游可能已改，请人工核对 README §5）"
-    else
-        python3 "$PATCHER" "$DEST" || warn "存在未匹配项，见上（上游可能已改，请人工核对 README §5）"
-    fi
+if [[ ! -f "$PATCHER" ]]; then
+    echo "::error::缺少 $PATCHER —— 源码未经 mainline 适配，继续编译必然失败" >&2
+    exit 1
+fi
+if [[ $CHECK -eq 1 ]]; then
+    python3 "$PATCHER" "$DEST" --check || {
+        echo "::error::适配补丁存在未匹配项（上游源码可能已改），见上" >&2
+        exit 1
+    }
 else
-    warn "缺少 $PATCHER，跳过适配补丁"
+    python3 "$PATCHER" "$DEST" || {
+        echo "::error::适配补丁存在未匹配项（上游源码可能已改），见上；请核对 README §5 后重试" >&2
+        exit 1
+    }
+fi
+
+# ---------------------------------------------------------------------------
+# 4. 适配自查（防「补丁静默没生效」）
+# ---------------------------------------------------------------------------
+step "4/5 校验适配已落盘"
+VERIFY="$ROOT/scripts/verify-uwe5621-adaptation.sh"
+if [[ -f "$VERIFY" ]]; then
+    bash "$VERIFY" "$DEST" || exit 1
+else
+    warn "缺少 $VERIFY，跳过适配校验（建议补上，可把「补丁没生效」提前暴露成一步明确失败）"
 fi
 
 # ---------------------------------------------------------------------------
 # 4. 指引
 # ---------------------------------------------------------------------------
-step "4/4 后续步骤"
+step "5/5 后续步骤"
 cat <<EOF
 固件放置（进 rootfs，不进 Image 也不进 modules.tar.gz）：只需以下两个文件
   /lib/firmware/${FW_DIR}/${FW_NAME}
