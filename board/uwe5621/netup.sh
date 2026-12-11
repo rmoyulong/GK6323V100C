@@ -31,6 +31,8 @@ set -u
 : "${UWE_NETUP_RETRY:=2}"           # 未关联时的额外重试次数
 : "${UWE_NETUP_ENABLE_NETWORKD:=1}" # 后端未启用时是否补一次 enable
 : "${UWE_NETUP_APPLY_TIMEOUT:=90}"
+: "${UWE_NETUP_MOUNT_A:=1}"         # 关联成功后补挂 fstab 里的网络文件系统（幂等）
+: "${UWE_NETUP_FS_TYPES:=nfs,nfs4}" # 交给 mount -a 的文件系统类型
 
 LOG="${UWE_NETUP_LOG:-/var/log/uwe5621-netup.log}"
 # 日志写不下去（例如非 root 手动跑）就退化成 /dev/null —— 否则重定向失败会连带
@@ -75,6 +77,35 @@ linked() {
     fi
 }
 
+# fstab 里有没有"网络文件系统"类型的条目？
+has_netfs() {
+    [ -r /etc/fstab ] || return 1
+    awk -v t="$UWE_NETUP_FS_TYPES" '
+        BEGIN { n = split(t, a, ",") }
+        /^[[:space:]]*#/ { next }
+        NF >= 4 { for (i = 1; i <= n; i++) if ($3 == a[i]) { found = 1; exit } }
+        END { exit(found ? 0 : 1) }
+    ' /etc/fstab 2>/dev/null
+}
+
+# 关联成功后，把 fstab 里的网络文件系统补挂一次（幂等）。
+# 背景：_netdev 条目会等 network-online.target，而本板 wlan0 的关联正是本脚本
+# 促成的 —— 系统早先试挂过一次、失败后不再重试，于是出现"要手工 mount -a"。
+# mount -a 只挂"还没挂"的条目，已挂的直接跳过，可以重复调用。
+mount_netfs() {
+    if [ "$MODE" = check ]; then return 0; fi
+    if [ "$UWE_NETUP_MOUNT_A" != "1" ]; then return 0; fi
+    if ! has_netfs; then return 0; fi
+    say "补挂 fstab 里的网络文件系统（mount -a -t $UWE_NETUP_FS_TYPES）"
+    if have mount; then
+        if mount -a -t "$UWE_NETUP_FS_TYPES" >>"$LOG" 2>&1; then
+            say "已挂载（或已全部在位）"
+        else
+            say "挂载有失败项（服务端未就绪时会这样）；稍后可由 systemd 或手工 mount -a 补上"
+        fi
+    fi
+}
+
 if [ "$(id -u)" -ne 0 ] && [ "$MODE" != check ]; then
     echo "需要 root：sudo bash $0（只报告用 --check）"
     exit 1
@@ -99,6 +130,7 @@ say "$IF: 存在=$(iface_up && echo 是 || echo 否) 关联=$(linked && echo 是
 
 if linked; then
     say "$IF 已关联 —— 无需处理"
+    mount_netfs
     exit 0
 fi
 
@@ -113,6 +145,18 @@ if [ "$MODE" = check ]; then
     if have iw; then
         say "--- iw dev $IF link ---"
         iw dev "$IF" link 2>/dev/null | sed 's/^/    /'
+    fi
+    if [ -r /etc/fstab ]; then
+        say "--- fstab 中的网络文件系统条目（$UWE_NETUP_FS_TYPES）---"
+        awk -v t="$UWE_NETUP_FS_TYPES" '
+            BEGIN { n = split(t, a, ",") }
+            /^[[:space:]]*#/ { next }
+            NF >= 4 { for (i = 1; i <= n; i++) if ($3 == a[i]) print "    " $1 " -> " $2 " (" $3 ")" }
+        ' /etc/fstab 2>/dev/null || true
+        if have findmnt; then
+            say "--- 当前已挂载的网络文件系统 ---"
+            findmnt -n -t "$UWE_NETUP_FS_TYPES" -o TARGET,SOURCE 2>/dev/null | sed 's/^/    /' || true
+        fi
     fi
     say "结论：后端 is-enabled/enable 不为 enabled，或接口一直没关联 —— 都是 netup 要补的那种情况"
     exit 0
@@ -160,6 +204,7 @@ while : ; do
     done
     if linked; then
         say "$IF 已关联（第 ${k} 次 apply 后等了 ${n}s）"
+        mount_netfs
         exit 0
     fi
     [ "$i" -lt "$UWE_NETUP_RETRY" ] || break

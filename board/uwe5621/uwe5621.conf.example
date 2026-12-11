@@ -50,3 +50,11 @@ UWE_NETUP_LINK_WAIT_S="45"     # 每次 apply 后等关联的最长秒数
 UWE_NETUP_RETRY="2"            # 未关联时的额外重试次数
 UWE_NETUP_ENABLE_NETWORKD="1"  # 后端没启用时是否自动补一次 enable（1=补）
 UWE_NETUP_APPLY_TIMEOUT="90"   # netplan apply 自身的超时
+
+# 关联成功之后，补挂 /etc/fstab 里的网络文件系统（NFS/CIFS 等）。
+#   症状：只用 Wi-Fi（不插网线）时，fstab 里的 NFS 开机挂不上，登录后手工
+#   `mount -a` 一下才好。原因：这类条目带 _netdev，会等到 network-online.target，
+#   而本板 wlan0 的关联是 netup 自己促成的，比早起的挂载尝试晚。
+#   netup 在确认关联后把没挂上的补挂一次（mount -a 对已挂条目是 no-op，可重复跑）。
+UWE_NETUP_MOUNT_A="1"          # 1=关联后补挂；0=不碰挂载
+UWE_NETUP_FS_TYPES="nfs,nfs4"  # 交给 mount -a -t 的文件系统类型（多个用逗号）
