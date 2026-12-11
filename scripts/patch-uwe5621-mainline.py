@@ -78,6 +78,19 @@ request_firmware 找不到固件、报 marlin download timeout。
      做法：与第 14 条同一套自适应写法，凡出现 call_usermodehelper( 调用的文件
      都显式补一次 umh.h 的包含（老内核无此头时退回 kmod.h）。
 
+ 17. cfg80211_ops 若干回调的签名几经变动（7.1 设备参数 net_device* ->
+     wireless_dev*、7.2 remain_on_channel 增 rx_addr、7.3 cookie 由 u64* 改按值、
+     7.4 add/del_key 的 bool pairwise 改 enum nl80211_key_type），逐条按
+     LINUX_VERSION_CODE 自适应；本板所用 7.4 上按新签名展开。设备参数差异收进
+     WIFI/cfg80211.c 的 SPRDWL_CFG_DEV_PARAM / SPRDWL_CFG_NDEV_DECL /
+     SPRDWL_CFG_DEVP 三个宏。
+
+ 18. 日志降噪（非适配必需，纯级别调整，不改功能与返回值）：sdiohal 的
+     BITS/PageSize/order 打印误用 sdiohal_err（内容是编译期常量），del_key 的
+     越界/空索引、cmdevt 取 vif 失败、main 的 peer ctx_id 不一致三处级别定为
+     错误，均降为 info/debug。默认级别（sprdwl_debug_level=L_ERR、
+     sdiohal_log_level=NORMAL）下不再输出，需要时提高级别仍可复现。
+
 用法
 ----
   ./scripts/patch-uwe5621-mainline.py <源码根目录> [--check]
@@ -1031,6 +1044,44 @@ def main():
         '\t*cookie = ++mgmt_index; /* [mainline-<7.3] 驱动自行编号，行尾注释用于幂等 */\n'
         '#endif\n',
         'cfg80211.c mgmt_tx 不再自行编号（7.3）')
+
+    # ---- 第 18 组：日志降噪（只调打印级别，不改任何功能与返回值） ----
+    # 这些消息在每次开机的正常流程里都会出现，级别却定成错误/无条件打印，
+    # 淹没了真正的故障信息；逐条按语义降到 info/debug 级别：
+    #   - sdiohal 的 BITS/PageSize/order 是编译期常量，本用 sdiohal_err 漏了级别；
+    #   - del_key 的越界/空索引是 wpa_supplicant 关联前清理全部 key 的正常调用；
+    #   - vif 取不到、peer ctx_id 不一致均属初始化早期上下文尚未建立。
+    # 降级后默认级别（sprdwl_debug_level=L_ERR、sdiohal_log_level=NORMAL）下不再输出，
+    # 需要时仍可提高级别复现，可观测性不丢。
+    patch(
+        'BSP/sdio/sdiohal_common.c',
+        '\tsdiohal_err(" sdio, BITS =%u, PageSize =%lu, order=%u, %u\\n",',
+        '\tsdiohal_debug(" sdio, BITS =%u, PageSize =%lu, order=%u, %u\\n",',
+        'sdiohal_common.c 版本信息改用调试级别（原误用 sdiohal_err，内容是编译期常量）')
+
+    patch(
+        'WIFI/cfg80211.c',
+        '\t\twl_ndev_log(L_ERR, ndev, "%s key index %d out of bounds!\\n", __func__,',
+        '\t\twl_ndev_log(L_INFO, ndev, "%s key index %d out of bounds!\\n", __func__,',
+        'cfg80211.c del_key 越界索引降为 info（wpa_supplicant 清理全部 key 的正常调用）')
+
+    patch(
+        'WIFI/cfg80211.c',
+        '\t\twl_ndev_log(L_ERR, ndev, "%s key index %d is empty!\\n", __func__,',
+        '\t\twl_ndev_log(L_INFO, ndev, "%s key index %d is empty!\\n", __func__,',
+        'cfg80211.c del_key 空 key 降为 info')
+
+    patch(
+        'WIFI/cmdevt.c',
+        '\t\t\twl_err("%s cant\'t get vif, ctx_id: %d\\n",',
+        '\t\t\twl_debug("%s cant\'t get vif, ctx_id: %d\\n",',
+        'cmdevt.c 取 vif 失败降为 debug（初始化早期 vif 尚未建立）')
+
+    patch(
+        'WIFI/main.c',
+        '\t\t\t\t\twl_err("ctx_id(%d) mismatch\\n",',
+        '\t\t\t\t\twl_debug("ctx_id(%d) mismatch\\n",',
+        'main.c peer ctx_id 不一致降为 debug')
 
     print('OK' if ok else 'PARTIAL/FAIL')
     return 0 if ok else 1
