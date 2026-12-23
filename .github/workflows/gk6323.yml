@@ -202,7 +202,7 @@ jobs:
           cp -f ./histb-mainline_patches/511-01-clk-hisilicon-add-GK6323V100C-CRG-clock-and-reset-dr.patch ./histb-patches
           cd histb-patches
           rm -f 810-03-ARM-dts-hisilicon-add-the-Huawei-EC6108V9C-board.patch
-          #rm -f 900-mach-cv200-bring-up-instruments.patch
+          rm -f 900-mach-cv200-bring-up-instruments.patch
           echo "已清理所有海思无关板级补丁，剩余补丁数：$(find . -name '*.patch' -type f | wc -l)"
           
       - name: 拉取内核源码（基线 commit 取自补丁库 baseline）
